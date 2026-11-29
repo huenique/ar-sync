@@ -66,7 +66,8 @@ type ReconcileReport struct {
 	Written     bool             `json:"written"`
 	OK          bool             `json:"ok"` // every check passed and nothing is waiting on a person
 	StockByHand []string         `json:"stockByHand"`
-	Renumbered  []string         `json:"renumbered,omitempty"` // office receipts given a number in the office block
+	Renumbered  []string         `json:"renumbered,omitempty"`
+	SchemaAdded []string         `json:"schemaAdded,omitempty"` // the office's Aronium module tables/columns added to the till // office receipts given a number in the office block
 	// TookStockByHand etc. are decided by Accept: the till's value is kept.
 }
 
@@ -245,7 +246,29 @@ type reconciler struct {
 // Reconcile compares base, mine and theirs, and (unless DryRun) writes theirs
 // plus B's own changes to Out with no _rt_ tables left in it.
 func Reconcile(in ReconcileInput) (*ReconcileReport, error) {
+	// Work on a copy of the till's file with the office's schema additions.
+	work := in.Out
+	if in.DryRun || work == "" {
+		f, err := os.CreateTemp("", "reconcile-*.db")
+		if err != nil {
+			return nil, err
+		}
+		work = f.Name()
+		f.Close()
+		defer os.Remove(work)
+	}
+	if err := copyPlain(in.Theirs, work); err != nil {
+		return nil, err
+	}
+	added, err := AlignSchema(work, in.Mine)
+	if err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	in.Theirs = work
 	r, rep, err := planReconcile(in)
+	if rep != nil {
+		rep.SchemaAdded = added
+	}
 	if err != nil || r == nil {
 		return rep, err
 	}
@@ -294,7 +317,7 @@ func planReconcile(in ReconcileInput) (*reconciler, *ReconcileReport, error) {
 		if ti == nil {
 			continue
 		}
-		for _, db := range []*sql.DB{r.mine, r.base} {
+		for _, db := range []*sql.DB{r.mine} {
 			c, err := tableCols(db, sp.Name)
 			if err != nil {
 				return nil, nil, err
@@ -498,7 +521,7 @@ func (r *reconciler) table(ti *tableInfo) error {
 	if err != nil {
 		return err
 	}
-	base, err := loadAll(r.base, ti, cols)
+	base, err := loadLoose(r.base, ti, cols)
 	if err != nil {
 		return err
 	}
@@ -655,7 +678,7 @@ func (r *reconciler) stock(ti *tableInfo) error {
 	if err != nil {
 		return err
 	}
-	base, err := loadAll(r.base, ti, cols)
+	base, err := loadLoose(r.base, ti, cols)
 	if err != nil {
 		return err
 	}
@@ -790,8 +813,10 @@ func sameRow(a, b []any) bool {
 // write copies the till's file to Out, applies the batch there, and takes the
 // sync tables out again so the result is a plain Aronium database.
 func (r *reconciler) write(schemaTag string) error {
-	if err := copyPlain(r.in.Theirs, r.in.Out); err != nil {
-		return err
+	if r.in.Theirs != r.in.Out {
+		if err := copyPlain(r.in.Theirs, r.in.Out); err != nil {
+			return err
+		}
 	}
 	d, err := Open(r.in.Out)
 	if err != nil {
@@ -888,4 +913,41 @@ func (r *reconciler) receiptClash(cols []string, v map[string]Value, th rows3) {
 	v["InternalNote"] = Value{S: &note}
 	r.rep.Renumbered = append(r.rep.Renumbered, old+" -> "+nn)
 	r.numbers["s"+nn] = true
+}
+
+// loadLoose is loadAll for an older copy that may lack a table (empty) or
+// columns (read as NULL): the base can predate an Aronium module's migration.
+func loadLoose(db *sql.DB, ti *tableInfo, cols []string) (rows3, error) {
+	have, err := tableCols(db, ti.Spec.Name)
+	if err != nil {
+		return nil, err
+	}
+	if len(have) == 0 {
+		return rows3{}, nil
+	}
+	hs := map[string]bool{}
+	for _, c := range have {
+		hs[c] = true
+	}
+	var present []string
+	var idx []int
+	for i, c := range cols {
+		if hs[c] {
+			present = append(present, c)
+			idx = append(idx, i)
+		}
+	}
+	part, err := loadAll(db, ti, present)
+	if err != nil {
+		return nil, err
+	}
+	out := rows3{}
+	for k, row := range part {
+		full := make([]any, len(cols))
+		for j, i := range idx {
+			full[i] = row[j]
+		}
+		out[k] = full
+	}
+	return out, nil
 }

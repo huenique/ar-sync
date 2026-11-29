@@ -15,6 +15,10 @@ func TestGoLiveWhileTillSells(t *testing.T) {
 	mustExec(t, r.bro.aro, "INSERT INTO Product(Name,Code,Price) VALUES('Hinge','H1',45)")
 	mustExec(t, r.bro.aro, "INSERT INTO Stock(ProductId,WarehouseId,Quantity) VALUES(4,1,1)")
 	r.bro.endOfDay(t)
+	// An Aronium module installed only on the office laptop migrated its pos.db.
+	mustExec(t, r.bro.aro, `CREATE TABLE ModX (Id INTEGER PRIMARY KEY AUTOINCREMENT, CustomerId INTEGER REFERENCES Customer (Id) ON DELETE SET NULL);
+		ALTER TABLE Product ADD COLUMN ModFlag INTEGER REFERENCES Customer (Id) ON DELETE SET NULL;
+		INSERT INTO Migration(Version,Description,FileName,Module,Date) VALUES('1.0','Add ModX','1_0__ModX.sql','Aronium.Pos.ModX','2026-11-27 08:31:38');`)
 
 	rep, err := TillGoLive(ReconcileInput{Base: r.base, Mine: r.b, Theirs: r.a, Lines: r.lines,
 		RestoredAt: r.restored, RenumberFrom: 500001, Accept: true}, "A")
@@ -23,6 +27,12 @@ func TestGoLiveWhileTillSells(t *testing.T) {
 	}
 	if len(rep.Renumbered) != 1 || !strings.HasSuffix(rep.Renumbered[0], "26-200-500001") {
 		t.Fatalf("renumbered %v", rep.Renumbered)
+	}
+	if len(rep.SchemaAdded) != 3 {
+		t.Fatalf("schema added %v", rep.SchemaAdded)
+	}
+	if n := count(t, r.aro.aro, "SELECT count(*) FROM sqlite_master WHERE name='Product' AND sql LIKE '%ModFlag INTEGER REFERENCES Customer (Id) ON DELETE SET NULL%'"); n != 1 {
+		t.Fatal("column not added verbatim")
 	}
 	// A sale rung before the sidecar puts the triggers on.
 	r.aro.sell(t, "26-200-000003", 1, 1, line{"Cement", 1, 260})

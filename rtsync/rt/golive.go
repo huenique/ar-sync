@@ -29,7 +29,14 @@ func TillGoLive(in ReconcileInput, node string) (*ReconcileReport, error) {
 		in.Node = "office"
 	}
 	in.DryRun = true
+	added, err := AlignSchema(in.Theirs, in.Mine)
+	if err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
+	}
 	plan, rep, err := planReconcile(in)
+	if rep != nil {
+		rep.SchemaAdded = added
+	}
 	if err != nil {
 		return rep, err
 	}
@@ -311,4 +318,215 @@ func BackupTo(src, dst string) error {
 	os.Remove(dst)
 	_, err = db.Exec("VACUUM INTO ?", dst)
 	return err
+}
+
+// AlignSchema gives `till` the tables, indexes and columns that `office` has
+// and it lacks, plus the office's extra Migration rows, so both laptops run
+// the same schema (an Aronium module installed on one laptop migrates its
+// pos.db only). Additive only, one short transaction; returns what it added.
+func AlignSchema(till, office string) ([]string, error) {
+	src, err := openRO(office)
+	if err != nil {
+		return nil, err
+	}
+	defer src.Close()
+	d, err := Open(till)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	have := func(q string, args ...any) bool {
+		var n int
+		d.one(q, args...).Scan(&n)
+		return n > 0
+	}
+	type obj struct{ typ, name, tbl, sql string }
+	var objs []obj
+	rows, err := src.Query(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite%' AND name NOT LIKE '\_rt\_%' ESCAPE '\' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var o obj
+		rows.Scan(&o.typ, &o.name, &o.tbl, &o.sql)
+		objs = append(objs, o)
+	}
+	rows.Close()
+	var stmts, added []string
+	newTable := map[string]bool{}
+	for _, o := range objs {
+		if o.typ != "table" {
+			continue
+		}
+		if !have("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", o.name) {
+			stmts = append(stmts, o.sql)
+			newTable[o.name] = true
+			added = append(added, "table "+o.name)
+			continue
+		}
+		cols, err := src.Query(`SELECT name, type, "notnull", dflt_value FROM pragma_table_info(?) ORDER BY cid`, o.name)
+		if err != nil {
+			return nil, err
+		}
+		type col struct {
+			name, typ string
+			nn        int
+			dflt      sql.NullString
+		}
+		var cs []col
+		for cols.Next() {
+			var c col
+			cols.Scan(&c.name, &c.typ, &c.nn, &c.dflt)
+			cs = append(cs, c)
+		}
+		cols.Close()
+		fks := map[string]string{}
+		fr, _ := src.Query(`SELECT "from", "table" FROM pragma_foreign_key_list(?)`, o.name)
+		for fr != nil && fr.Next() {
+			var f, p string
+			fr.Scan(&f, &p)
+			fks[f] = p
+		}
+		if fr != nil {
+			fr.Close()
+		}
+		for _, c := range cs {
+			if have("SELECT count(*) FROM pragma_table_info(?) WHERE name=?", o.name, c.name) {
+				continue
+			}
+			if exact := colDef(o.sql, c.name); exact != "" {
+				stmts = append(stmts, "ALTER TABLE "+qi(o.name)+" ADD COLUMN "+exact)
+				added = append(added, "column "+o.name+"."+c.name)
+				continue
+			}
+			def := qi(c.name) + " " + c.typ
+			if c.dflt.Valid {
+				def += " DEFAULT " + c.dflt.String
+			}
+			if c.nn == 1 {
+				if !c.dflt.Valid {
+					return nil, fmt.Errorf("%s.%s is NOT NULL without a default: cannot add it", o.name, c.name)
+				}
+				def += " NOT NULL"
+			}
+			if p, ok := fks[c.name]; ok {
+				def += " REFERENCES " + qi(p) + " (Id)"
+			}
+			stmts = append(stmts, "ALTER TABLE "+qi(o.name)+" ADD COLUMN "+def)
+			added = append(added, "column "+o.name+"."+c.name)
+		}
+	}
+	for _, o := range objs {
+		if o.typ != "index" || have("SELECT count(*) FROM sqlite_master WHERE name=?", o.name) {
+			continue
+		}
+		if newTable[o.tbl] || have("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", o.tbl) {
+			stmts = append(stmts, o.sql)
+			added = append(added, "index "+o.name)
+		}
+	}
+	var migs [][]any
+	var migCols []string
+	if len(stmts) > 0 {
+		mr, err := src.Query("SELECT * FROM Migration")
+		if err == nil {
+			migCols, _ = mr.Columns()
+			for mr.Next() {
+				v := make([]any, len(migCols))
+				p := make([]any, len(migCols))
+				for i := range v {
+					p[i] = &v[i]
+				}
+				mr.Scan(p...)
+				migs = append(migs, v)
+			}
+			mr.Close()
+		}
+	}
+	if len(stmts) == 0 {
+		return nil, nil
+	}
+	if _, err := d.exec("BEGIN IMMEDIATE"); err != nil {
+		return nil, err
+	}
+	for _, s := range stmts {
+		if _, err := d.exec(s); err != nil {
+			d.rollback()
+			return nil, fmt.Errorf("%s: %w", s, err)
+		}
+	}
+	for _, v := range migs {
+		key := 0
+		for i, c := range migCols {
+			if c == "FileName" {
+				key = i
+			}
+		}
+		var n int
+		d.one("SELECT count(*) FROM Migration WHERE "+qi(migCols[key])+" IS ?", v[key]).Scan(&n)
+		if n > 0 {
+			continue
+		}
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(v)), ",")
+		cols := make([]string, len(migCols))
+		for i, c := range migCols {
+			cols[i] = qi(c)
+		}
+		if _, err := d.exec("INSERT INTO Migration("+strings.Join(cols, ",")+") VALUES("+marks+")", v...); err != nil {
+			d.rollback()
+			return nil, err
+		}
+		added = append(added, fmt.Sprintf("migration %v", v[key]))
+	}
+	_, err = d.exec("COMMIT")
+	return added, err
+}
+
+// colDef finds a column's definition, verbatim, in a CREATE TABLE statement.
+func colDef(create, col string) string {
+	i := strings.IndexByte(create, '(')
+	if i < 0 {
+		return ""
+	}
+	body := create[i+1:]
+	var parts []string
+	depth, start := 0, 0
+	var quote byte
+	for j := 0; j < len(body); j++ {
+		ch := body[j]
+		switch {
+		case quote != 0:
+			if ch == quote {
+				quote = 0
+			}
+		case ch == 0x27 || ch == '"' || ch == '`':
+			quote = ch
+		case ch == '[':
+			quote = ']'
+		case ch == '(':
+			depth++
+		case ch == ')':
+			if depth == 0 {
+				parts = append(parts, body[start:j])
+				j = len(body)
+				continue
+			}
+			depth--
+		case ch == ',' && depth == 0:
+			parts = append(parts, body[start:j])
+			start = j + 1
+		}
+	}
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		f := strings.Fields(p)
+		if len(f) == 0 {
+			continue
+		}
+		name := strings.Trim(f[0], "[]\"`")
+		if strings.EqualFold(name, col) {
+			return p
+		}
+	}
+	return ""
 }
