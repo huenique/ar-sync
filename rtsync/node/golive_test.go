@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http/httptest"
 	"os"
@@ -63,13 +64,30 @@ func TestGoLiveUnattended(t *testing.T) {
 		t.Fatal("the office's new product did not leave a pending till restart")
 	}
 	sale(t, adb, "26-200-000002", 1, 1) // rung after the copy went out
-	if done, _ := gb.Step(); done {
-		t.Fatal("office joined while Aronium was open there")
+	// Someone is using Aronium on the office laptop: ar-sync refuses to close it.
+	clk := time.Now()
+	gb.Now = func() time.Time { return clk }
+	safe, started := false, 0
+	gb.SafeClose = func() error {
+		if !safe {
+			return errors.New("not safe")
+		}
+		aroOpen = false
+		return nil
 	}
-	aroOpen = false
+	gb.StartAronium = func() error { started++; aroOpen = true; return nil }
+	if done, _ := gb.Step(); done {
+		t.Fatal("office joined while Aronium was in use there")
+	}
+	// Idle with an empty receipt: closed, joined and reopened in one step.
+	safe = true
+	clk = clk.Add(6 * time.Minute)
 	bdb.Close()
 	if done, err := gb.Step(); !done || err != nil {
 		t.Fatalf("office: %v %v", done, err)
+	}
+	if started != 1 || !aroOpen {
+		t.Fatalf("Aronium not reopened after the join (started=%d)", started)
 	}
 	if _, err := os.Stat(filepath.Join(GoLiveDir(cfgB), "office.db")); err == nil {
 		t.Fatal("office data left in the shared folder")

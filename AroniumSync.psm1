@@ -457,6 +457,20 @@ function Invoke-RtNotify {
         [string[]]$Buttons = @()
     )
     if ($Kind -eq 'restart') { return (Invoke-RestartAronium -Config $Config) }
+    # Idle-safe kinds: never close Aronium while someone uses it or a receipt is open.
+    if ($Kind -eq 'safe-close') { return (Invoke-SafeClose -Config $Config -IdleMinutes 15) }
+    if ($Kind -in @('safe-restart', 'safe-restart-now')) {
+        $idle = $(if ($Kind -eq 'safe-restart-now') { 2 } else { 15 })
+        $r = Invoke-SafeClose -Config $Config -IdleMinutes $idle -Text 'Loading new prices and products, Aronium will reopen in a moment.'
+        if ($r -ne 'closed') { return $r }
+        [void](Start-Aronium -Config $Config)
+        return 'restarted'
+    }
+    if ($Kind -eq 'start-aronium') {
+        if (@(Get-AroniumProcess -Config $Config).Count -gt 0) { return 'started' }
+        [void](Start-Aronium -Config $Config)
+        return 'started'
+    }
     if ($Kind -eq 'rebaseline') {
         # Real-time sync was turned off after a full exchange: this laptop's pos.db now holds the
         # other laptop's sales too. Take it as the new baseline so it isn't paused as "sold here".
@@ -1933,6 +1947,7 @@ function Initialize-RtConfig {
         notifyCmd    = @((Get-PowerShellExe), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $appDir 'rt-notify.ps1'))
         laterFile    = (Join-Path $Config.stateDir 'rt-later.flag')
         openHour     = [int](([string]$Config.shopHours.open).Split(':')[0])
+        closeHour    = [int](([string]$Config.shopHours.close).Split(':')[0])
     }
     if (& $prop $settings 'relayUrl') { $rt['relayUrl'] = & $prop $settings 'relayUrl' }
     elseif (& $prop $old 'relayUrl') { $rt['relayUrl'] = & $prop $old 'relayUrl' }
@@ -2033,6 +2048,77 @@ function Get-RtBinary {
         Move-Item -LiteralPath ($bin + '.part') -Destination $bin -Force
     }
     return $bin
+}
+
+
+# ---------------------------------------------------------------- idle-safe close / restart
+
+function Get-IdleSeconds {
+    # Seconds since the last keyboard or mouse input in this session.
+    if (-not ('ArSyncIdle' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class ArSyncIdle {
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO p);
+    public static double Seconds() {
+        LASTINPUTINFO i = new LASTINPUTINFO(); i.cbSize = (uint)Marshal.SizeOf(i);
+        if (!GetLastInputInfo(ref i)) return 0;
+        return unchecked((uint)Environment.TickCount - i.dwTime) / 1000.0;
+    }
+}
+'@
+    }
+    return [ArSyncIdle]::Seconds()
+}
+
+function Test-AroniumReceiptEmpty {
+    # True only when Aronium shows its selling screen with an empty receipt and nothing else open.
+    # Aronium keeps an unpaid receipt in memory only (PosOrder stays empty, checked 2026-11-29),
+    # and closing it drops that receipt silently, so anything uncertain counts as "not empty".
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $procs = @(Get-AroniumProcess -Config $Config)
+    if ($procs.Count -ne 1) { return $false }
+    try {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        $A = [Windows.Automation.AutomationElement]
+        $cond = New-Object Windows.Automation.PropertyCondition($A::ProcessIdProperty, $procs[0].Id)
+        $wins = $A::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $cond)
+        if ($wins.Count -ne 1) { return $false }
+        $win = $wins[0]
+        $winCond = New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty, [Windows.Automation.ControlType]::Window)
+        if ($win.FindAll([Windows.Automation.TreeScope]::Descendants, $winCond).Count -gt 0) { return $false }   # a dialog is open
+        # Dialogs and forms (change price, payment, product editing) add text boxes; the selling
+        # screen shows only its product search box (PART_TextBox).
+        $editCond = New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)
+        foreach ($ed in $win.FindAll([Windows.Automation.TreeScope]::Descendants, $editCond)) {
+            if (-not $ed.Current.IsOffscreen -and $ed.Current.AutomationId -ne 'PART_TextBox') { return $false }
+        }
+        $txt = New-Object Windows.Automation.PropertyCondition($A::NameProperty, 'No items')
+        $e = $win.FindFirst([Windows.Automation.TreeScope]::Descendants, $txt)
+        return ($null -ne $e -and -not $e.Current.IsOffscreen)
+    } catch { return $false }
+}
+
+function Test-AroniumSafeToClose {
+    param([Parameter(Mandatory)][hashtable]$Config, [int]$IdleMinutes = 15)
+    if ((Get-IdleSeconds) -lt ($IdleMinutes * 60)) { return $false }
+    return (Test-AroniumReceiptEmpty -Config $Config)
+}
+
+function Invoke-SafeClose {
+    # Closes Aronium only when nobody has used the laptop for IdleMinutes and the receipt is empty.
+    # Graceful only; never force. Returns 'closed', 'not-running', 'not-safe' or 'busy'.
+    param([Parameter(Mandatory)][hashtable]$Config, [int]$IdleMinutes = 15, [string]$Text = 'Syncing with the till, Aronium will reopen in a moment.')
+    if (@(Get-AroniumProcess -Config $Config).Count -eq 0) { return 'not-running' }
+    if (-not (Test-AroniumSafeToClose -Config $Config -IdleMinutes $IdleMinutes)) { return 'not-safe' }
+    Show-SyncToast -Config $Config -Kind 'rt-reopen' -Text $Text
+    if (-not (Close-AroniumGracefully -Config $Config -TimeoutSeconds 30)) {
+        Write-SyncLog -Config $Config -Level WARN -Message 'Idle close: Aronium did not close in 30 s; leaving it open.'
+        return 'busy'
+    }
+    Write-SyncLog -Config $Config -Message "Idle close: Aronium closed (idle $IdleMinutes min, empty receipt)."
+    return 'closed'
 }
 
 Export-ModuleMember -Function *-*

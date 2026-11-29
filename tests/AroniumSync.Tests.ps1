@@ -1317,6 +1317,33 @@ Describe 'Real-time sync hooks (<Kind> DB)' -ForEach $Cases {
         $x.Task.Actions.Exec.Arguments | Should -Match 'WindowStyle Hidden'
     }
 
+    It 'closes Aronium only when idle with an empty receipt, and never forces it' {
+        Mock Get-AroniumProcess -ModuleName AroniumSync { [pscustomobject]@{ Id = 1 } }
+        Mock Get-IdleSeconds -ModuleName AroniumSync { 60 }
+        Mock Test-AroniumReceiptEmpty -ModuleName AroniumSync { $true }
+        Invoke-RtNotify -Config $A -Kind 'safe-close' | Should -Be 'not-safe'          # used a minute ago
+        Mock Get-IdleSeconds -ModuleName AroniumSync { 16 * 60 }
+        Mock Test-AroniumReceiptEmpty -ModuleName AroniumSync { $false }
+        Invoke-RtNotify -Config $A -Kind 'safe-close' | Should -Be 'not-safe'          # receipt has items
+        Should -Invoke Close-AroniumGracefully -ModuleName AroniumSync -Times 0 -Exactly
+        Mock Test-AroniumReceiptEmpty -ModuleName AroniumSync { $true }
+        Invoke-RtNotify -Config $A -Kind 'safe-close' | Should -Be 'closed'
+        Should -Invoke Show-SyncToast -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter { $Text -like 'Syncing with the till*' }
+        Should -Invoke Start-Aronium -ModuleName AroniumSync -Times 0 -Exactly
+        Mock Close-AroniumGracefully -ModuleName AroniumSync { $false }
+        Invoke-RtNotify -Config $A -Kind 'safe-restart' | Should -Be 'busy'
+        Should -Invoke Start-Aronium -ModuleName AroniumSync -Times 0 -Exactly
+    }
+
+    It 'restarts after closing time with a short idle, during the day only after 15 minutes' {
+        Mock Get-AroniumProcess -ModuleName AroniumSync { [pscustomobject]@{ Id = 1 } }
+        Mock Test-AroniumReceiptEmpty -ModuleName AroniumSync { $true }
+        Mock Get-IdleSeconds -ModuleName AroniumSync { 3 * 60 }
+        Invoke-RtNotify -Config $A -Kind 'safe-restart' | Should -Be 'not-safe'
+        Invoke-RtNotify -Config $A -Kind 'safe-restart-now' | Should -Be 'restarted'
+        Should -Invoke Start-Aronium -ModuleName AroniumSync -Times 1 -Exactly
+    }
+
     It 'after real-time sync is turned off, the viewing laptop takes its data as the new baseline' {
         $B = $L.B
         Add-TestSale -Database $B.dbPath

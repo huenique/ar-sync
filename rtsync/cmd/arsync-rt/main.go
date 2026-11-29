@@ -118,7 +118,9 @@ func run(args []string) error {
 		// never stopped; until this finishes the laptop works exactly as before.
 		base := filepath.Dir(*cfgPath)
 		g := &node.GoLive{Cfg: cfg, Log: lg, WorkDir: filepath.Join(base, "state", "golive"),
-			BackupDir: filepath.Join(base, "backups"), Running: func() bool { return node.ProcessRunning(cfg.AroniumImage) }}
+			BackupDir: filepath.Join(base, "backups"), Running: func() bool { return node.ProcessRunning(cfg.AroniumImage) },
+			SafeClose:    func() error { return node.RunNotify(cfg, "safe-close") },
+			StartAronium: func() error { return node.RunNotify(cfg, "start-aronium") }}
 		for {
 			done, err := g.Step()
 			if err != nil {

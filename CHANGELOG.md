@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.1.5
+
+- **Idle-safe close and restart.** Aronium is closed gracefully (never forced) only when all three hold:
+  - Nobody has used the laptop for 15 minutes. After shop hours (Mon-Sat 8-18, and all of Sunday), 2 minutes is enough.
+  - The selling screen shows an empty receipt.
+  - No dialog or form is open.
+
+  Aronium keeps an unpaid receipt only in memory and drops it on close, so this check is strict. If Aronium doesn't close within 30 seconds, it's left alone.
+- **The office laptop joins by itself** the first time Aronium is idle like that. It shows "Syncing with the till, Aronium will reopen in a moment." and reopens Aronium right away.
+- **Both laptops reload new prices and products** with the same idle-safe restart. The till's restart prompt stays for when it is busy.
+
 ## v1.1.4
 
 - The office laptop never asks anyone to do anything.

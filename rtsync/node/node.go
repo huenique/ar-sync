@@ -54,6 +54,8 @@ type Config struct {
 	LaterFile string `json:"laterFile"`
 	// OpenHour: before this local hour a pending till restart runs by itself (default 8).
 	OpenHour int `json:"openHour"`
+	// CloseHour: shop closes at this local hour, Mon-Sat (default 18).
+	CloseHour int `json:"closeHour"`
 	// StuckSec: a peer change that keeps failing this long is set aside and
 	// reported (default 300).
 	StuckSec int `json:"stuckSec"`
@@ -84,6 +86,9 @@ func (c *Config) defaults() {
 	}
 	if c.OpenHour == 0 {
 		c.OpenHour = 8
+	}
+	if c.CloseHour == 0 {
+		c.CloseHour = 18
 	}
 	if c.Role == "" {
 		c.Role = "till"
@@ -171,7 +176,13 @@ func New(cfg Config, lg *log.Logger) (*Node, error) {
 		UpdaterRunning: func() bool { return UpdaterRunning() },
 		AroniumStarted: func() (time.Time, bool) { return ProcessStarted(cfg.AroniumImage) }}
 	nd.Notify = nd.runNotify
-	nd.RestartAronium = func() error { return nd.runNotifyErr("restart", "Restarting Aronium to load the office's changes.") }
+	nd.RestartAronium = func() error {
+		kind := "safe-restart" // idle 15 min and an empty receipt
+		if !nd.ShopOpen(nd.Now()) {
+			kind = "safe-restart-now" // closed shop: idle 2 min and an empty receipt
+		}
+		return nd.runNotifyErr(kind, "")
+	}
 	return nd, nil
 }
 

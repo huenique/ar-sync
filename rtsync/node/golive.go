@@ -142,7 +142,13 @@ type GoLive struct {
 	BackupDir string
 	Now       func() time.Time
 	Running   func() bool // Aronium open on this laptop
-	lastToast map[string]time.Time
+	// SafeClose closes Aronium only if idle with an empty receipt (nil error = closed).
+	SafeClose func() error
+	// StartAronium reopens it after a join that SafeClose made room for.
+	StartAronium func() error
+	lastToast    map[string]time.Time
+	lastClose    time.Time
+	closedByUs   bool
 }
 
 func (g *GoLive) now() time.Time {
@@ -428,8 +434,31 @@ func (g *GoLive) officeStep() (bool, error) {
 		return false, nil
 	}
 	if g.Running() {
-		g.notify("golive-close", "Real-time sync with the till finishes by itself the next time Aronium is closed or this laptop restarts. Until then this laptop works as usual.", 30*time.Minute)
-		g.status(GoStatus{Step: "waiting for Aronium to be closed on this laptop"})
+		// Close it ourselves only when nobody is using it and its receipt is
+		// empty (ar-sync checks both); reopened right after the join.
+		if g.SafeClose != nil && g.now().Sub(g.lastClose) >= 5*time.Minute {
+			g.lastClose = g.now()
+			if err := g.SafeClose(); err == nil {
+				for i := 0; i < 30 && g.Running(); i++ {
+					time.Sleep(time.Second)
+				}
+				if !g.Running() {
+					g.closedByUs = true
+				}
+			}
+		}
+	}
+	if g.closedByUs {
+		defer func() {
+			if !g.Running() && g.StartAronium != nil {
+				g.StartAronium()
+			}
+			g.closedByUs = false
+		}()
+	}
+	if g.Running() {
+		g.notify("golive-close", "Real-time sync with the till finishes by itself when Aronium is not in use. Until then this laptop works as usual.", 6*time.Hour)
+		g.status(GoStatus{Step: "waiting for Aronium to be idle or closed on this laptop"})
 		return false, nil
 	}
 	for _, sfx := range []string{"-journal", "-wal"} {
@@ -543,5 +572,26 @@ func (g *GoLive) officeBlockNow(dir string) {
 	}
 	if err := rt.SetReceiptBlock(g.Cfg.DBPath, g.now().Year(), int64(OfficeBlock)+own); err != nil {
 		g.Log.Printf("receipt block: %v", err)
+	}
+}
+
+// RunNotify runs ar-sync's notify hook and waits (exit 0 = done).
+func RunNotify(cfg Config, kind string) error {
+	if len(cfg.NotifyCmd) == 0 {
+		return errors.New("no notify command")
+	}
+	args := append(append([]string{}, cfg.NotifyCmd[1:]...), "-Kind", kind, "-Text", "")
+	cmd := exec.Command(cfg.NotifyCmd[0], args...)
+	done := make(chan error, 1)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(3 * time.Minute):
+		cmd.Process.Kill() // the PowerShell helper, never Aronium
+		return errors.New("notify timed out")
 	}
 }

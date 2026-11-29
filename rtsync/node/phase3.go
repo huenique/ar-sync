@@ -23,11 +23,12 @@ var catalogTables = map[string]bool{
 }
 
 const (
-	msgPrices    = "Prices/products updated from the office - restart Aronium when no customer is waiting."
-	msgOfficeZ   = "End of day belongs on the till. This Z report stays on this laptop; the till's End of day still counts these sales."
-	msgPaused    = "Real-time sync is paused: the two laptops run different Aronium versions. Update Aronium on both laptops."
-	msgKilled    = "Real-time sync is off on this laptop. Ask the owner before selling here."
-	retoastEvery = time.Hour
+	msgPrices       = "Prices/products updated from the office - restart Aronium when no customer is waiting."
+	msgPricesOffice = "Prices/products updated from the till. Aronium reloads them by itself when it is not in use."
+	msgOfficeZ      = "End of day belongs on the till. This Z report stays on this laptop; the till's End of day still counts these sales."
+	msgPaused       = "Real-time sync is paused: the two laptops run different Aronium versions. Update Aronium on both laptops."
+	msgKilled       = "Real-time sync is off on this laptop. Ask the owner before selling here."
+	retoastEvery    = time.Hour
 )
 
 // Step is one pass of the sidecar loop.
@@ -130,9 +131,6 @@ func (n *Node) runNotifyErr(kind, text string) error {
 // ---------------------------------------------------------------- till: restart after catalog changes
 
 func (n *Node) catalogChanged(tables map[string]int) {
-	if n.cfg.Role != "till" {
-		return
-	}
 	hit := false
 	for t := range tables {
 		if catalogTables[t] {
@@ -150,8 +148,23 @@ func (n *Node) catalogChanged(tables map[string]int) {
 	})
 	n.setStatus(func(s *Status) { s.RestartDue = true })
 	if !n.laterClicked() {
-		n.toast("prices", msgPrices, 15*time.Minute, "restart-aronium", "restart-later")
+		n.toast("prices", n.pricesMsg(), 15*time.Minute, "restart-aronium", "restart-later")
 	}
+}
+
+func (n *Node) pricesMsg() string {
+	if n.cfg.Role == "office" {
+		return msgPricesOffice
+	}
+	return msgPrices
+}
+
+// ShopOpen: Mon-Sat between OpenHour and CloseHour, local time.
+func (n *Node) ShopOpen(t time.Time) bool {
+	if t.Weekday() == time.Sunday {
+		return false
+	}
+	return t.Hour() >= n.cfg.OpenHour && t.Hour() < n.cfg.CloseHour
 }
 
 func (n *Node) laterClicked() bool {
@@ -187,19 +200,22 @@ func (n *Node) checkRestart() {
 	if !running {
 		return // it loads fresh data when it next opens
 	}
-	if n.Now().Hour() < n.cfg.OpenHour {
-		if last, ok := n.lastToast["auto-restart"]; ok && n.Now().Sub(last) < 10*time.Minute {
-			return
-		}
+	// Restart by itself when nobody is using Aronium and the receipt is empty
+	// (ar-sync checks both; outside shop hours a short idle is enough).
+	if last, ok := n.lastToast["auto-restart"]; !ok || n.Now().Sub(last) >= 10*time.Minute {
 		n.lastToast["auto-restart"] = n.Now()
-		n.log.Printf("before opening: restarting Aronium to load the office's changes")
-		if err := n.RestartAronium(); err != nil {
-			n.log.Printf("restart: %v", err)
+		if err := n.RestartAronium(); err == nil {
+			n.log.Printf("restarted Aronium (idle, empty receipt) to load the other laptop's changes")
+			return
+		} else {
+			n.log.Printf("idle restart not done: %v", err)
 		}
-		return
+	}
+	if !n.ShopOpen(n.Now()) {
+		return // nobody to show a prompt to
 	}
 	if !n.laterClicked() {
-		n.toast("prices", msgPrices, retoastEvery, "restart-aronium", "restart-later")
+		n.toast("prices", n.pricesMsg(), retoastEvery, "restart-aronium", "restart-later")
 	}
 }
 

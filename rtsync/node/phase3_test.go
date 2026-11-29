@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,8 +36,9 @@ func TestTillToastAndRestartFlow(t *testing.T) {
 	a.n.Notify, a.n.Now = seen.fn, clk.now
 	aroStart := clk.t.Add(-2 * time.Hour) // Aronium has been open since 08:00
 	a.n.AroniumStarted = func() (time.Time, bool) { return aroStart, true }
-	restarts := 0
-	a.n.RestartAronium = func() error { restarts++; return nil }
+	attempts := 0
+	// ar-sync refuses: someone is using the till (or a receipt is open).
+	a.n.RestartAronium = func() error { attempts++; return errors.New("not safe now") }
 	ctx := context.Background()
 
 	// A sale from the office does not ask the till to restart.
@@ -56,9 +58,9 @@ func TestTillToastAndRestartFlow(t *testing.T) {
 	if seen.count("prices") != 1 || !a.n.Status().RestartDue {
 		t.Fatalf("prices toasts=%d restartDue=%v", seen.count("prices"), a.n.Status().RestartDue)
 	}
-	// During the day the till is never restarted by itself.
-	if restarts != 0 {
-		t.Fatal("till restarted by itself during shop hours")
+	// The idle-safe restart was tried once (throttled), refused, and the prompt stays.
+	if attempts != 1 {
+		t.Fatalf("idle restart attempts = %d, want 1", attempts)
 	}
 	// "Later" holds the reminder for an hour.
 	later := filepath.Join(t.TempDir(), "later.flag")
@@ -85,7 +87,7 @@ func TestTillToastAndRestartFlow(t *testing.T) {
 	}
 }
 
-func TestTillRestartsItselfBeforeOpening(t *testing.T) {
+func TestTillRestartsItselfWhenSafe(t *testing.T) {
 	a, b := pair(t, "")
 	clk := &clock{time.Date(2026, 11, 30, 18, 30, 0, 0, time.Local)}
 	a.n.Now = clk.now
@@ -96,13 +98,13 @@ func TestTillRestartsItselfBeforeOpening(t *testing.T) {
 	execSQL(t, b.aro, "UPDATE Product SET Price=99 WHERE Id=2") // office edits after closing
 	settle()
 	a.n.Step(context.Background())
-	if restarts != 0 {
-		t.Fatal("restarted at 18:30")
-	}
-	clk.t = time.Date(2026, 12, 1, 7, 40, 0, 0, time.Local) // left open overnight
-	a.n.Step(context.Background())
+	// After closing time ar-sync's idle check allows it (the mock says yes).
 	if restarts != 1 {
-		t.Fatalf("restarts before opening = %d, want 1", restarts)
+		t.Fatalf("restarts after closing = %d, want 1", restarts)
+	}
+	if a.n.ShopOpen(clk.t) || !a.n.ShopOpen(time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)) ||
+		a.n.ShopOpen(time.Date(2026, 11, 29, 10, 0, 0, 0, time.Local)) {
+		t.Fatal("shop hours: Mon-Sat 8-18")
 	}
 }
 

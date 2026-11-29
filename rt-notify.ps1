@@ -6,7 +6,10 @@ Import-Module (Join-Path $PSScriptRoot 'AroniumSync.psm1') -Force
 $cfg = Get-SyncConfig -Path (Join-Path $PSScriptRoot 'config.json')
 try {
     $b = @($Buttons.Split(',') | Where-Object { $_ })
-    [void](Invoke-RtNotify -Config $cfg -Kind $Kind -Text $Text -Buttons $b)
+    $r = Invoke-RtNotify -Config $cfg -Kind $Kind -Text $Text -Buttons $b
+    # The sidecar reads the exit code: 0 done, 2 not done (not safe now, or Aronium busy).
+    if ($r -in @('not-safe', 'busy', 'not-running')) { exit 2 }
+    exit 0
 } catch {
     Write-SyncLog -Config $cfg -Level ERROR -Message ('rt-notify failed: ' + $_.Exception.Message)
     exit 1
