@@ -1,10 +1,15 @@
 # Changelog
 
+## v1.1.1
+
+- **Fix:** the real-time supervisor (`rt-run.ps1`) failed on every restart check after its first, because `rt.json` has no `relayUrl` yet. The sidecar kept running, but would not have been restarted if it stopped.
+
 ## v1.1.0
 
 - **Real-time two-way sync** (`rtrsync-rt.exe`, the "AroniumSync RT" task). Both laptops can sell and edit, and each change reaches the other in seconds to a minute, through OneDrive.
 - **Joining happens by itself, without closing the till:**
-  - The office laptop's changes since its last restore are packed into `OneDriveroniumt-golive`.
+  - The office laptop's changes since its last restore are packed into `OneDriveronium
+t-golive`.
   - When the till next runs the sync, it backs up `pos.db`, adds those changes in one short write, and publishes a copy.
   - The office laptop takes that copy the next time Aronium is closed on it.
   - Office receipts that reused a till number get numbers in the office block (500001 and up). The old number goes in the receipt's internal note.

@@ -1297,6 +1297,7 @@ Describe 'Real-time sync hooks (<Kind> DB)' -ForEach $Cases {
         $kb = (Read-JsonFile $pb).key
         $kb | Should -Match '^[0-9a-f]{64}$'
         $pa = Initialize-RtConfig -Config $A
+        Initialize-RtConfig -Config $A | Should -Be $pa   # second start: rt.json has no relayUrl
         $ra = Read-JsonFile $pa
         $ra.key | Should -Be $kb
         $ra.node | Should -Be 'A'

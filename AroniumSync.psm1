@@ -1908,7 +1908,8 @@ function Initialize-RtConfig {
     $settings = Read-JsonFile (Join-Path $dir 'settings.json')
     $old = Read-JsonFile $path
     $key = $null
-    if ($old -and $old.key) { $key = [string]$old.key }
+    $prop = { param($o, $n) if ($o -and $o.PSObject.Properties[$n]) { [string]$o.PSObject.Properties[$n].Value } else { '' } }
+    if (& $prop $old 'key') { $key = & $prop $old 'key' }
     elseif (Test-Path -LiteralPath $keyFile) { $key = ([IO.File]::ReadAllText($keyFile)).Trim() }
     elseif ($Config.role -eq 'reader') {
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
@@ -1933,8 +1934,8 @@ function Initialize-RtConfig {
         laterFile    = (Join-Path $Config.stateDir 'rt-later.flag')
         openHour     = [int](([string]$Config.shopHours.open).Split(':')[0])
     }
-    if ($settings -and $settings.relayUrl) { $rt['relayUrl'] = [string]$settings.relayUrl }
-    elseif ($old -and $old.relayUrl) { $rt['relayUrl'] = [string]$old.relayUrl }
+    if (& $prop $settings 'relayUrl') { $rt['relayUrl'] = & $prop $settings 'relayUrl' }
+    elseif (& $prop $old 'relayUrl') { $rt['relayUrl'] = & $prop $old 'relayUrl' }
     $json = $rt | ConvertTo-Json -Depth 4
     $cur = $(if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllText($path) } else { '' })
     if ($cur -ne $json) { Write-FileAtomic -Path $path -Text $json }
