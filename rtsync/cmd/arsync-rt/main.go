@@ -4,6 +4,8 @@
 //	arsync-rt run    -config rt.json         run the sidecar
 //	arsync-rt status -config rt.json         print sync state as JSON
 //	arsync-rt kill   -config rt.json [-both] turn real-time sync off (one-writer sync resumes)
+//	arsync-rt reconcile -base B0 -office B -till A -stamp restore-stamp.json -out merged.db [-dry] [-accept]
+//	arsync-rt verify -db pos.db [-against other.json]  Id-free digest to compare the laptops
 package main
 
 import (
@@ -35,6 +37,10 @@ func main() {
 		err = status(os.Args[2:])
 	case "kill":
 		err = kill(os.Args[2:])
+	case "reconcile":
+		err = reconcileCmd(os.Args[2:])
+	case "verify":
+		err = verifyCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -45,7 +51,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: arsync-rt seed -db PATH -node NAME | run -config FILE | status -config FILE | kill -config FILE [-both]")
+	fmt.Fprintln(os.Stderr, "usage: arsync-rt seed -db PATH -node NAME | run -config FILE | status -config FILE | kill -config FILE [-both] | reconcile ... | verify -db PATH [-against FILE]")
 	os.Exit(2)
 }
 
