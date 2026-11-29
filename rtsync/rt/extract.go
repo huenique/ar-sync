@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -107,6 +108,11 @@ func (d *DB) ExtractSettled(since int64, limit int, settleMs int64) (*Batch, err
 				continue
 			}
 			c.Src = d.stockSrc(r.seq, r.rid.Int64, r.keyv.String, r.wall)
+			if c.Src == SrcCount && r.cols.Valid {
+				if q, err := strconv.ParseFloat(r.cols.String, 64); err == nil {
+					c.Abs = &q
+				}
+			}
 		case "D":
 			if c.GID, err = d.logGID(ti, r.rid.Int64, r.keyv.String); err != nil {
 				return nil, err
@@ -147,7 +153,7 @@ func (d *DB) readRow(ti *tableInfo, rowid int64, cols []string) (map[string]Valu
 	}
 	sel := make([]string, len(cols))
 	for i, c := range cols {
-		sel[i] = qi(c)
+		sel[i] = ti.colSel(c)
 	}
 	rows, err := d.query("SELECT "+strings.Join(sel, ",")+" FROM "+qi(ti.Spec.Name)+" WHERE rowid=?", rowid)
 	if err != nil {

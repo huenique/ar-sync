@@ -58,10 +58,13 @@ func (n *Node) Step(ctx context.Context) {
 		n.setStatus(func(s *Status) { s.Paused = "" })
 	}
 	n.showNotices()
-	if n.cfg.Role == "till" {
-		n.checkRestart()
-	} else {
+	n.checkRestart() // both laptops reload new prices when idle
+	if n.cfg.Role != "till" {
 		n.checkOfficeZ()
+	}
+	if n.Now().Sub(n.lastDelivery) >= time.Minute {
+		n.lastDelivery = n.Now()
+		n.checkDeliveries()
 	}
 	if n.Now().Sub(n.lastShare) > time.Minute {
 		if err := n.PublishShare(); err != nil {
@@ -257,4 +260,25 @@ func KillPaths(c Config) []string {
 		out = append(out, filepath.Join(c.ShareDir, "rt", "KILL"))
 	}
 	return out
+}
+
+// checkDeliveries reverses a delivery entered on both laptops (strong match
+// only; see rt.ReverseDuplicateDeliveries) and tells the shop.
+func (n *Node) checkDeliveries() {
+	var block int64
+	if n.cfg.Role == "office" {
+		block = 500000
+	}
+	var notes []string
+	if err := n.Engine(func(e *rt.DB) error {
+		var err error
+		notes, err = e.ReverseDuplicateDeliveries(block)
+		return err
+	}); err != nil {
+		n.log.Printf("duplicate deliveries: %v", err)
+	}
+	for _, t := range notes {
+		delete(n.lastToast, "double-delivery")
+		n.toast("double-delivery", t, 0)
+	}
 }

@@ -377,6 +377,39 @@ func (d *DB) applyStock(ti *tableInfo, c *Change) error {
 		}
 		return errMissingParent{"Product", parts[0]}
 	}
+	keyv := fmt.Sprintf("%d|%d", keys[0], keys[1])
+	// Stock counts: the newest count wins, and only stock changes entered after
+	// it (by HLC) are added on top. A change entered before the newest count
+	// here is already in what was counted.
+	var lastCount sql.NullInt64
+	if err := d.one("SELECT max(hlc) FROM _rt_shist WHERE keyv=? AND cnt=1", keyv).Scan(&lastCount); err != nil {
+		return err
+	}
+	if lastCount.Valid && lastCount.Int64 > c.HLC {
+		_, err := d.exec("INSERT INTO _rt_shist(keyv,delta,hlc,cnt) VALUES(?,?,?,0)", keyv, c.Delta, c.HLC)
+		return err
+	}
+	if c.Abs != nil {
+		var after float64
+		if err := d.one("SELECT IFNULL(SUM(delta),0) FROM _rt_shist WHERE keyv=? AND cnt=0 AND hlc>?", keyv, c.HLC).Scan(&after); err != nil {
+			return err
+		}
+		target := *c.Abs + after
+		res, err := d.exec("UPDATE Stock SET Quantity=? WHERE ProductId=? AND WarehouseId=?", target, keys[0], keys[1])
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			if _, err := d.exec("INSERT INTO Stock(ProductId,WarehouseId,Quantity) VALUES(?,?,?)", keys[0], keys[1], target); err != nil {
+				return err
+			}
+		}
+		_, err = d.exec("INSERT INTO _rt_shist(keyv,delta,hlc,cnt) VALUES(?,?,?,1)", keyv, c.Delta, c.HLC)
+		return err
+	}
+	if _, err := d.exec("INSERT INTO _rt_shist(keyv,delta,hlc,cnt) VALUES(?,?,?,0)", keyv, c.Delta, c.HLC); err != nil {
+		return err
+	}
 	res, err := d.exec("UPDATE Stock SET Quantity = Quantity + ? WHERE ProductId=? AND WarehouseId=?", c.Delta, keys[0], keys[1])
 	if err != nil {
 		return err

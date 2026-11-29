@@ -276,6 +276,7 @@ func (d *DB) Prune(acked int64, keepMs int64) (int64, error) {
 	// Double-entry bookkeeping only needs the last few minutes.
 	d.exec("DELETE FROM _rt_srecv WHERE hlc < ?", cut<<hlcShift)
 	d.exec("DELETE FROM _rt_dupown WHERE seq NOT IN (SELECT seq FROM _rt_log)")
+	d.exec("DELETE FROM _rt_shist WHERE hlc < ?", (time.Now().UnixMilli()-30*24*3600*1000)<<hlcShift)
 	return r.RowsAffected()
 }
 

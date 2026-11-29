@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.6
+
+- **Fix (before the till joins):** dates synced to the other laptop, or merged in at go-live, kept their exact stored text. Before this, the Go SQLite driver rewrote them as `2026-11-29 00:00:00 +0000 UTC`, which Aronium may not read. Date columns are now read as raw text.
+- **Stock counts converge.**
+  - An inventory count travels as "set to X at time T". Stock changes entered after T are added on top. Changes entered before T are already in the count, so they are ignored.
+  - If both laptops count, the later count wins. Counting the same item on both laptops no longer doubles it.
+- **A delivery entered on both laptops is reversed automatically**, once, by the laptop that entered it second.
+  - It's reversed with a visible "Loss and damage" document that names both delivery numbers. To undo, delete that document (then check those items' stock). Nothing is deleted automatically.
+  - Strong match only: same supplier, exactly the same products and quantities, the same supplier reference number (or the same date when either has none), and entered within 24 hours of each other.
+  - Weaker matches stay a warning.
+- **The office laptop also reloads new prices** with the idle-safe restart.
+
 ## v1.1.5
 
 - **Idle-safe close and restart.** Aronium is closed gracefully (never forced) only when all three hold:

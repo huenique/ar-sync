@@ -40,9 +40,10 @@ func (ti *tableInfo) triggerSQL() []string {
 	switch ti.Spec.Kind {
 	case KindStock:
 		k := func(ref string) string { return keyExpr(ref, []string{"ProductId", "WarehouseId"}) }
-		add("INSERT", "", ins("S", "NEW.rowid", k("NEW"), "NULL", "NEW.Quantity"))
+		// cols carries the quantity after the change: a stock count travels as "set to".
+		add("INSERT", "", ins("S", "NEW.rowid", k("NEW"), "CAST(NEW.Quantity AS TEXT)", "NEW.Quantity"))
 		add("UPDATE", "OLD.Quantity IS NOT NEW.Quantity OR OLD.ProductId IS NOT NEW.ProductId OR OLD.WarehouseId IS NOT NEW.WarehouseId",
-			ins("S", "NEW.rowid", k("NEW"), "NULL", "NEW.Quantity - OLD.Quantity"))
+			ins("S", "NEW.rowid", k("NEW"), "CAST(NEW.Quantity AS TEXT)", "NEW.Quantity - OLD.Quantity"))
 		add("DELETE", "", ins("S", "OLD.rowid", k("OLD"), "NULL", "-OLD.Quantity"))
 		return out
 	}

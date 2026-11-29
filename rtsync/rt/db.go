@@ -37,6 +37,18 @@ type tableInfo struct {
 	HasCol  map[string]bool
 	HasDate bool // has DateUpdated
 	NotNull map[string]bool
+	// DateCol: declared DATE/DATETIME/TIME/TIMESTAMP. The driver turns such
+	// text into Go times; colSel reads them as the exact stored text instead.
+	DateCol map[string]bool
+}
+
+// colSel is the SELECT expression for a column that keeps Aronium's stored
+// value exactly (dates as their original text, other types unchanged).
+func (ti *tableInfo) colSel(c string) string {
+	if ti.DateCol[c] {
+		return "CASE WHEN typeof(" + qi(c) + ")='text' THEN " + qi(c) + "||'' ELSE " + qi(c) + " END"
+	}
+	return qi(c)
 }
 
 // Open opens pos.db with foreign keys on (as Aronium does) and a 5 s busy
@@ -100,8 +112,8 @@ func (d *DB) loadSchema() error {
 	d.sch = map[string]*tableInfo{}
 	for i := range Replicated {
 		sp := &Replicated[i]
-		ti := &tableInfo{Spec: sp, FKMap: map[string]string{}, HasCol: map[string]bool{}, NotNull: map[string]bool{}}
-		rows, err := d.query(`SELECT name, pk, "notnull" FROM pragma_table_info(?) ORDER BY cid`, sp.Name)
+		ti := &tableInfo{Spec: sp, FKMap: map[string]string{}, HasCol: map[string]bool{}, NotNull: map[string]bool{}, DateCol: map[string]bool{}}
+		rows, err := d.query(`SELECT name, pk, "notnull", upper(type) FROM pragma_table_info(?) ORDER BY cid`, sp.Name)
 		if err != nil {
 			return err
 		}
@@ -111,15 +123,16 @@ func (d *DB) loadSchema() error {
 		}
 		var pks []pkc
 		for rows.Next() {
-			var n string
+			var n, typ string
 			var pk, nn int
-			if err := rows.Scan(&n, &pk, &nn); err != nil {
+			if err := rows.Scan(&n, &pk, &nn, &typ); err != nil {
 				rows.Close()
 				return err
 			}
 			ti.Cols = append(ti.Cols, n)
 			ti.HasCol[n] = true
 			ti.NotNull[n] = nn == 1
+			ti.DateCol[n] = strings.Contains(typ, "DATE") || strings.Contains(typ, "TIME")
 			if pk > 0 {
 				pks = append(pks, pkc{n, pk})
 			}

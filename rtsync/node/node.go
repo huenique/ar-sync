@@ -145,12 +145,13 @@ type Node struct {
 	stuckSeq  int64
 	stuckFrom time.Time
 
-	client    *http.Client
-	startSeen time.Time
-	startMig  int64
-	status    Status
-	statusMu  sync.Mutex
-	lastShare time.Time
+	client       *http.Client
+	startSeen    time.Time
+	startMig     int64
+	status       Status
+	statusMu     sync.Mutex
+	lastShare    time.Time
+	lastDelivery time.Time
 }
 
 // New opens the database and prepares the node. The database must be seeded.

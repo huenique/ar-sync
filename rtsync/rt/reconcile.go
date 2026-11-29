@@ -143,7 +143,7 @@ func loadAll(db *sql.DB, ti *tableInfo, cols []string) (rows3, error) {
 	kc := keyCols(ti)
 	sel := make([]string, 0, len(kc)+len(cols))
 	for _, c := range append(append([]string{}, kc...), cols...) {
-		sel = append(sel, qi(c))
+		sel = append(sel, ti.colSel(c))
 	}
 	r, err := db.Query("SELECT " + strings.Join(sel, ",") + " FROM " + qi(ti.Spec.Name))
 	if err != nil {

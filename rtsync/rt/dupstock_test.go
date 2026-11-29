@@ -125,15 +125,68 @@ func TestDupStockOneAfterTheOther(t *testing.T) {
 }
 
 func TestDupStockCountAndManualEdit(t *testing.T) {
-	// An inventory count document on one laptop and a direct stock edit (no
-	// document) on the other: both are checked.
+	// A stock count travels as "set to": it is not a double entry. A direct
+	// edit entered after the count is added on top of it, on both laptops.
 	a, b := newPair(t, newSeedFile(t))
-	a.stockDoc(t, docInventory, "26-300-000001", 2, -3)
+	a.stockDoc(t, docInventory, "26-300-000001", 2, -3) // counted 47
+	time.Sleep(5 * time.Millisecond)
 	mustExec(t, b.aro, "UPDATE Stock SET Quantity = Quantity - 3 WHERE ProductId=2")
 	syncBoth(t, a, b)
-	w := "Possible double entry: Rebar 10mm -3 was entered on both laptops. Check stock."
-	wantNotices(t, a, w)
-	wantNotices(t, b, w)
+	syncBoth(t, a, b)
+	wantNotices(t, a)
+	wantNotices(t, b)
+	if qa, qb := stockOf(t, a, 2), stockOf(t, b, 2); qa != 44 || qb != 44 {
+		t.Fatalf("stock A %v B %v, want 44 on both", qa, qb)
+	}
+}
+
+// count sets a product's stock the way an inventory count does.
+func (l *laptop) count(t *testing.T, number string, pid int64, qty float64) {
+	t.Helper()
+	now := time.Now().Format("2006-01-02 15:04:05.0000000")
+	tx, _ := l.aro.Begin()
+	defer tx.Rollback()
+	r, err := tx.Exec(`INSERT INTO Document (Number, UserId, Date, StockDate, Total, DateCreated, DateUpdated, DocumentTypeId, WarehouseId)
+		VALUES (?,1,?,?,0,?,?,?,1)`, number, now, now, now, now, docInventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := r.LastInsertId()
+	tx.Exec(`INSERT INTO DocumentItem (DocumentId, ProductId, Quantity, Price) VALUES (?,?,?,0)`, doc, pid, qty)
+	tx.Exec("UPDATE Stock SET Quantity = ? WHERE ProductId=? AND WarehouseId=1", qty, pid)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStockCountBothLaptopsConverge(t *testing.T) {
+	a, b := newPair(t, newSeedFile(t))
+	// Both count the same item (50 on the shelf... 47 after a breakage).
+	a.count(t, "26-300-000001", 2, 47)
+	time.Sleep(5 * time.Millisecond)
+	b.count(t, "26-300-500001", 2, 47)
+	syncBoth(t, a, b)
+	syncBoth(t, a, b)
+	if qa, qb := stockOf(t, a, 2), stockOf(t, b, 2); qa != 47 || qb != 47 {
+		t.Fatalf("both counted 47: A %v B %v", qa, qb)
+	}
+	wantNotices(t, a)
+	wantNotices(t, b)
+}
+
+func TestStockCountKeepsLaterSalesDropsEarlierOnes(t *testing.T) {
+	a, b := newPair(t, newSeedFile(t))
+	b.sell(t, "26-200-500001", 1, 1, line{"Rebar 10mm", 1, 154}) // before the count: already on the shelf count
+	time.Sleep(5 * time.Millisecond)
+	a.count(t, "26-300-000001", 2, 40)
+	time.Sleep(5 * time.Millisecond)
+	b.sell(t, "26-200-500002", 1, 1, line{"Rebar 10mm", 2, 154}) // after the count
+	a.sell(t, "26-200-000001", 1, 1, line{"Rebar 10mm", 1, 154}) // after the count, on the till
+	syncBoth(t, a, b)
+	syncBoth(t, a, b)
+	if qa, qb := stockOf(t, a, 2), stockOf(t, b, 2); qa != 37 || qb != 37 {
+		t.Fatalf("stock A %v B %v, want 37 (40 counted, then -2 and -1)", qa, qb)
+	}
 }
 
 func TestDupStockOutsideWindow(t *testing.T) {

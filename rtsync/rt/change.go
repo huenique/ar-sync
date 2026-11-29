@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Value is one column value. Exactly one field is set; G marks a foreign key
@@ -39,6 +40,14 @@ func valueOf(v any) Value {
 			i = 1
 		}
 		return Value{I: &i}
+	case time.Time:
+		// Only reached if a date column was read without colSel: write it the
+		// way Aronium does, never Go's default format.
+		s := x.Format("2006-01-02 15:04:05")
+		if ns := x.Nanosecond(); ns != 0 {
+			s += fmt.Sprintf(".%07d", ns/100)
+		}
+		return Value{S: &s}
 	}
 	s := fmt.Sprint(v)
 	return Value{S: &s}
@@ -70,6 +79,9 @@ type Change struct {
 	// Src: what caused a Stock change on the laptop that made it (SrcSale,
 	// SrcCatchUp, or "" for anything else). Used only for the double-entry warning.
 	Src string `json:"src,omitempty"`
+	// Abs: for a stock count (Src "count"), the quantity it set. The receiver
+	// sets that and adds the stock changes entered after it (by HLC).
+	Abs *float64 `json:"a,omitempty"`
 }
 
 // Batch is a run of one laptop's changes, seq From..To inclusive. To can be
@@ -143,6 +155,13 @@ func (d *DB) stamp() error {
 		ti := d.sch[r.tbl]
 		if ti != nil && r.op == "S" && r.delta.Float64 != 0 {
 			if err := d.checkOwnStock(r.seq, r.rid.Int64, r.keyv.String, r.delta.Float64, r.wall, h); err != nil {
+				return err
+			}
+			cnt := 0
+			if d.stockSrc(r.seq, r.rid.Int64, r.keyv.String, r.wall) == SrcCount {
+				cnt = 1
+			}
+			if _, err := d.exec("INSERT INTO _rt_shist(keyv,delta,hlc,cnt) VALUES(?,?,?,?)", r.keyv.String, r.delta.Float64, h, cnt); err != nil {
 				return err
 			}
 		}

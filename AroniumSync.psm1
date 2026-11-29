@@ -482,7 +482,7 @@ function Invoke-RtNotify {
     $ok = @($Buttons | Where-Object { $_ -in @('restart-aronium', 'restart-later') })
     # A possible double stock entry stays on screen until someone has seen it, and each product
     # gets its own toast: a delivery entered twice warns for many lines at once.
-    Show-SyncToast -Config $Config -Kind ('rt-' + $Kind) -Text $Text -Buttons $ok -Persistent:($Kind -in @('paused', 'killed', 'double-entry')) `
+    Show-SyncToast -Config $Config -Kind ('rt-' + $Kind) -Text $Text -Buttons $ok -Persistent:($Kind -in @('paused', 'killed', 'double-entry', 'double-delivery')) `
         -Id (Get-RtToastId -Kind $Kind -Text $Text)
     return 'shown'
 }
@@ -492,7 +492,7 @@ function Get-RtToastId {
     # double-entry warnings: one per text, so different products stack and a repeat still replaces.
     param([Parameter(Mandatory)][string]$Kind, [string]$Text = '')
     $id = 'aronium-sync-rt-' + $Kind
-    if ($Kind -ne 'double-entry') { return $id }
+    if ($Kind -notin @('double-entry', 'double-delivery')) { return $id }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { $h = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text)) } finally { $sha.Dispose() }
     return $id + '-' + (($h[0..5] | ForEach-Object { $_.ToString('x2') }) -join '')

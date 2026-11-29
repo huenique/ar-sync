@@ -34,7 +34,11 @@ const (
 	SrcOther   = ""        // delivery, stock count, loss, manual edit: checked
 	SrcSale    = "sale"    // a sales document (sale or refund): never checked
 	SrcCatchUp = "catchup" // net change found after triggers were off: no context, never checked
+	SrcCount   = "count"   // an inventory count: travels as "set to", never checked
 )
+
+// inventoryCategory is Aronium's DocumentCategory Id for inventory counts.
+const inventoryCategory = 3
 
 // salesCategory is Aronium's DocumentCategory Id for sales documents (Sales
 // 200 and Refund 220 belong to it). Aronium ships the categories with fixed
@@ -48,6 +52,9 @@ const dupDDL = `
 CREATE TABLE IF NOT EXISTS _rt_srecv(id INTEGER PRIMARY KEY AUTOINCREMENT, keyv TEXT NOT NULL, delta REAL NOT NULL,
   hlc INTEGER NOT NULL, matched INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS _rt_dupown(seq INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS _rt_shist(id INTEGER PRIMARY KEY AUTOINCREMENT, keyv TEXT NOT NULL, delta REAL NOT NULL,
+  hlc INTEGER NOT NULL, cnt INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS _rt_shist_k ON _rt_shist(keyv, hlc);
 CREATE TABLE IF NOT EXISTS _rt_notice(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);
 `
 
@@ -89,6 +96,9 @@ func (d *DB) stockSrc(seq, rid int64, keyv string, wall int64) string {
 		ORDER BY L.seq DESC LIMIT 1`, seq, seq-5000, wall-5000, pid).Scan(&cat)
 	if err == nil && cat.Valid && cat.Int64 == salesCategory {
 		return SrcSale
+	}
+	if err == nil && cat.Valid && cat.Int64 == inventoryCategory {
+		return SrcCount
 	}
 	return SrcOther
 }
