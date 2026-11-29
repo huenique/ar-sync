@@ -152,19 +152,19 @@ func TestServerAuth(t *testing.T) {
 	}
 	// wrong key: unknown store
 	w, _ := NewClient(r.ts.URL, key2, "A")
-	if _, err := w.Outbox(ctx); err == nil || !strings.Contains(err.Error(), "401") {
+	if _, err := w.Outbox(ctx); !errors.Is(err, ErrAuth) {
 		t.Fatalf("wrong key: %v", err)
 	}
 	// right store, A's token presented as B
 	imp := *r.a
 	imp.Node = "B"
-	if _, err := imp.Outbox(ctx); err == nil || !strings.Contains(err.Error(), "401") {
+	if _, err := imp.Outbox(ctx); !errors.Is(err, ErrAuth) {
 		t.Fatalf("A's token as B: %v", err)
 	}
 	// right store and node, bad token
 	bad := *r.a
 	bad.token = strings.Repeat("0", 64)
-	if _, err := bad.Outbox(ctx); err == nil || !strings.Contains(err.Error(), "401") {
+	if _, err := bad.Outbox(ctx); !errors.Is(err, ErrAuth) {
 		t.Fatalf("bad token: %v", err)
 	}
 	// unknown laptop name
@@ -172,16 +172,20 @@ func TestServerAuth(t *testing.T) {
 	if _, err := c.Outbox(ctx); err == nil {
 		t.Fatal("unknown node accepted")
 	}
-	// After 20 failures from one address, even good calls from it get 429.
+	// After 20 failures from one address, bad calls get 429, then one try
+	// per 30 s; a good laptop behind the same address is never locked out.
 	for i := 0; i < 20; i++ {
 		bad.Outbox(ctx)
 	}
-	if _, err := r.a.Outbox(ctx); err == nil || !strings.Contains(err.Error(), "429") {
-		t.Fatalf("after many failures: %v", err)
+	if _, err := bad.Outbox(ctx); !errors.Is(err, ErrBusy) {
+		t.Fatalf("bad calls after many failures: %v", err)
 	}
-	r.clk.add(11 * time.Minute)
 	if _, err := r.a.Outbox(ctx); err != nil {
-		t.Fatalf("lockout did not end: %v", err)
+		t.Fatalf("good laptop locked out by another's bad token: %v", err)
+	}
+	r.clk.add(31 * time.Second)
+	if _, err := bad.Outbox(ctx); !errors.Is(err, ErrAuth) {
+		t.Fatalf("one more try after 30 s: %v", err)
 	}
 	// health needs no auth and says nothing
 	resp, _ := http.Get(r.ts.URL + "/v1/health")
@@ -331,7 +335,7 @@ func TestServerLimits(t *testing.T) {
 	// burst of 30, then 1/s
 	var limited bool
 	for i := 0; i < 40; i++ {
-		if _, err := r.b.Outbox(ctx); err != nil && strings.Contains(err.Error(), "429") {
+		if _, err := r.b.Outbox(ctx); errors.Is(err, ErrBusy) {
 			limited = true
 			break
 		}

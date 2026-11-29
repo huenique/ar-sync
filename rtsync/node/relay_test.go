@@ -51,7 +51,10 @@ func newRelayRig(t *testing.T, opt relay.Options, keys ...string) *relayRig {
 	}
 	raw, _ := json.Marshal(c)
 	os.WriteFile(r.cfg, raw, 0o600)
-	opt.Dir, opt.ConfigPath, opt.Log, opt.Now = r.dir, r.cfg, log.New(r.logs, "", 0), r.clk.now
+	if opt.Now == nil {
+		opt.Now = r.clk.now
+	}
+	opt.Dir, opt.ConfigPath, opt.Log = r.dir, r.cfg, log.New(r.logs, "", 0)
 	r.opt = opt
 	r.start(t)
 	r.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -191,7 +194,7 @@ func TestRelayWrongKeyOrForgedSegmentRejected(t *testing.T) {
 	// B with another key: different store id and token, the relay refuses it.
 	b.n.cfg.Key = "ffffffffffffffffffffffffffffffff"
 	b.n.initRelay()
-	if _, _, err := b.n.PullOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "401") {
+	if _, _, err := b.n.PullOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "not authorized") {
 		t.Fatalf("wrong key: %v", err)
 	}
 	if got := scalar(t, b.aro, "SELECT count(*) FROM Document"); got != "0" {
@@ -424,4 +427,75 @@ func TestRelayRestoredLaptopStopsItself(t *testing.T) {
 	if n := scalar(t, a.aro, "SELECT count(*) FROM Document WHERE Number='B-after-restore'"); n != "0" {
 		t.Fatal("restored laptop pushed repeated seqs")
 	}
+}
+
+// A change too large for the relay (a big product image) is not re-uploaded
+// every 250 ms; the peer is told and takes it from OneDrive, and later
+// changes go by the relay again.
+func TestRelayOversizeChangeGoesByOneDrive(t *testing.T) {
+	share := t.TempDir()
+	a, b, rr := relayPair(t, share, relay.Options{MaxBody: 8 << 10})
+	execSQL(t, a.aro, "UPDATE Product SET Image=randomblob(40000) WHERE Id=1")
+	push(t, rr, a)
+	if a.n.rl.tooBig == 0 {
+		t.Fatal("oversize change not noticed")
+	}
+	pushes := strings.Count(rr.logs.String(), "pushed")
+	push(t, rr, a)
+	if strings.Count(rr.logs.String(), "pushed") != pushes {
+		t.Fatal("oversize change pushed again")
+	}
+	if err := a.n.PublishShare(); err != nil {
+		t.Fatal(err)
+	}
+	pullVia(t, b, "relay") // relay up, but B reads OneDrive for it
+	if got := scalar(t, b.aro, "SELECT length(Image) FROM Product WHERE Id=1"); got != "40000" {
+		t.Fatalf("image length on B %s", got)
+	}
+	push(t, rr, b)
+	pullVia(t, a, "relay") // A learns B applied it
+	sale(t, a.aro, "A-after", 1, 1)
+	push(t, rr, a)
+	if a.n.rl.tooBig != 0 {
+		t.Fatal("oversize flag not cleared")
+	}
+	pullVia(t, b, "relay")
+	if n := scalar(t, b.aro, "SELECT count(*) FROM Document WHERE Number='A-after'"); n != "1" {
+		t.Fatal("later change did not come by the relay")
+	}
+}
+
+// The real loops (push ticker, long-poll watcher, wake) on the real clock.
+func TestRelayRunLoops(t *testing.T) {
+	rr := newRelayRig(t, relay.Options{Now: time.Now}, testKey)
+	a, b := pair(t, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{}, 2)
+	for _, s := range []*side{a, b} {
+		s.n.cfg.PeerURLs = nil
+		s.n.cfg.Listen = "127.0.0.1:0"
+		s.n.cfg.RelayURL = rr.ts.URL
+		s.n.cfg.RelayWaitSec = 2
+		if err := s.n.initRelay(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range []*side{a, b} {
+		go func(n *Node) { n.Run(ctx); done <- struct{}{} }(s.n)
+	}
+	defer func() { cancel(); <-done; <-done }()
+	sale(t, a.aro, "RUN-A", 1, 1)
+	sale(t, b.aro, "RUN-B", 2, 1)
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if scalar(t, b.aro, "SELECT count(*) FROM Document WHERE Number='RUN-A'") == "1" &&
+			scalar(t, a.aro, "SELECT count(*) FROM Document WHERE Number='RUN-B'") == "1" {
+			if a.n.Status().Route != "relay" || b.n.Status().Route != "relay" {
+				t.Fatalf("routes %q %q", a.n.Status().Route, b.n.Status().Route)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("sales did not cross in 15 s: A %+v B %+v", a.n.Status(), b.n.Status())
 }

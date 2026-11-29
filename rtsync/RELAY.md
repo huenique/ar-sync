@@ -29,10 +29,11 @@ The relay is the main route between the two laptops when they are apart. It runs
   - After a TTL expiry, the sender resends from its own log, because rows the peer hasn't acknowledged are never pruned there. But the sender must be online. A laptop away more than 14 days can't catch up from the relay alone while the other laptop is off.
   - Shorter TTL: less ciphertext kept. Longer: more independence.
 - **Limits.**
-  - 8 MiB per push. The client halves its page when refused.
+  - 32 MiB per push (nginx allows 33m), because Product and ProductGroup carry an `Image` blob. The client halves its page when refused.
+  - A single change over the limit is not re-uploaded. The sender flags it in its sealed status, and the peer then reads OneDrive for it even while the relay is up. Later changes go by the relay again.
   - 512 MiB and 100,000 segments per store.
   - 20 requests/s per laptop (burst 60), and 2 open long-polls.
-  - 20 bad auths per address, then one try per 30 s.
+  - 20 bad auths per address, then one try per 30 s. Only bad attempts count, so one laptop with a wrong key can't lock out the other behind the same NAT. After a 401 or 429 the sidecar waits 30 s before trying again.
 - **Logs.** Store id prefix (8 characters), laptop, seq range, bytes and status code. No payloads, no tokens. nginx's access log has the paths only.
 
 ## Server (once)
@@ -50,7 +51,7 @@ It does the following:
   - `127.0.0.1:47900`
   - non-root (65532)
   - read-only root filesystem, all capabilities dropped
-  - 128 MiB memory
+  - 256 MiB memory
   - log rotation
 - data: `/var/lib/rtsync-relay/data`
 - config: `/etc/rtsync-relay/stores.json` (`root:65532`, mode 640)
@@ -80,9 +81,15 @@ Removing a store from `stores.json` deletes its data on the relay at the next sw
 
 ## Checking it
 
-- `arsync-rt status -config rt.json` shows `route` (relay, lan or share) and `relayUrl`.
+- `arsync-rt status -config rt.json` shows `route` (the last route that worked: relay, lan or share), `relayUrl`, and `relayDownSince` (empty while the relay answers).
 - The sidecar log shows `route: relay -> share`, `relay unreachable: ... (OneDrive after 60s)` and `relay reachable again after ...`.
 - `docker logs rtsync-relay` on the droplet shows pushes, acks and expiries.
+
+## Known limits
+
+- **A half-up relay.** If the relay serves pulls but refuses one laptop's pushes (disk full, quota, that laptop misconfigured), the other laptop's pulls keep succeeding. It never fails over to OneDrive, so the refused laptop's changes wait until the relay recovers. Nothing is lost, and the refused laptop logs the error, but OneDrive doesn't cover this case.
+- **No alerting.** Nobody is told when the relay is down. The laptops fall back to OneDrive after 60 s.
+- **One droplet.** A droplet outage means OneDrive speed until it's back.
 
 ## Tests
 
@@ -96,6 +103,8 @@ Removing a store from `stores.json` deletes its data on the relay at the next sw
   - duplicate delivery over relay, LAN and OneDrive, and a wiped relay
   - kill-switch drain over the relay alone
   - a restored database stopping itself
+  - an oversize change going by OneDrive
+  - the real push, long-poll and wake loops (`Run`, also under `-race`)
 - End to end through the deployed relay, with synthetic databases and a throwaway key whose creds are in `stores.json`:
 
   ```

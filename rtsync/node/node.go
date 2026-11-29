@@ -420,6 +420,10 @@ func (n *Node) PullOnce(ctx context.Context) (applied int, via string, err error
 	if n.rl != nil {
 		a, err := n.relayPull(ctx)
 		applied += a
+		if err == nil && n.cfg.ShareDir != "" && n.peerNeedsShare() {
+			a, err = n.ReadShare() // a change the peer can't send by relay
+			applied += a
+		}
 		if err == nil {
 			return applied, "relay", nil
 		}

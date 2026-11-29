@@ -38,9 +38,15 @@ type relayState struct {
 	statusAt time.Time
 	final    bool
 
-	mu        sync.Mutex
-	downSince time.Time
-	lastErr   map[string]string
+	tooBig   int64     // seq of a change too large for the relay (0: none)
+	tooBigAt time.Time // when it last failed
+	mu       sync.Mutex
+	// peerTooBig: the peer has a change it can't push through the relay, so
+	// its changes from there on come by OneDrive (or the LAN).
+	peerTooBig int64
+	backoff    time.Time // no calls before this (after a 401 or 429)
+	downSince  time.Time
+	lastErr    map[string]string
 }
 
 // errUnreachable wraps a relay failure that means the relay could not be
@@ -81,6 +87,7 @@ func (n *Node) relayUp() {
 	r.mu.Unlock()
 	if !was.IsZero() {
 		n.log.Printf("relay reachable again after %v", n.Now().Sub(was).Round(time.Second))
+		n.Engine(func(e *rt.DB) error { return e.SetMeta("relay_down_since", "") })
 	}
 	n.setStatus(func(s *Status) { s.RelayDownSince = time.Time{} })
 }
@@ -94,8 +101,15 @@ func (n *Node) relayDown(err error) {
 	}
 	since := r.downSince
 	r.mu.Unlock()
+	if errors.Is(err, relay.ErrAuth) || errors.Is(err, relay.ErrBusy) {
+		r.mu.Lock()
+		r.backoff = n.Now().Add(30 * time.Second)
+		r.mu.Unlock()
+	}
 	if first {
 		n.log.Printf("relay unreachable: %v (OneDrive after %ds)", err, n.cfg.RelayFailoverSec)
+		// `arsync-rt status` reads pos.db: an outage must show there too.
+		n.Engine(func(e *rt.DB) error { return e.SetMeta("relay_down_since", since.Format(time.RFC3339)) })
 	}
 	n.setStatus(func(s *Status) { s.RelayDownSince = since })
 }
@@ -122,6 +136,16 @@ func (n *Node) logOnce(kind string, err error) {
 	if !same && err != nil {
 		n.log.Printf("relay %s: %v", kind, err)
 	}
+}
+
+var errBackoff = errors.New("waiting 30 s after the relay refused us")
+
+// backingOff: a 401 or 429 came back less than 30 s ago; don't hammer.
+func (n *Node) backingOff() bool {
+	r := n.rl
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return n.Now().Before(r.backoff)
 }
 
 func (n *Node) relayCall(err error) error {
@@ -172,6 +196,9 @@ func (n *Node) notePeerRemote(h hello) {
 func (n *Node) relayPull(ctx context.Context) (int, error) {
 	r := n.rl
 	total := 0
+	if n.backingOff() {
+		return 0, errUnreachable{errBackoff}
+	}
 	for page := 0; page < 10000; page++ {
 		last := n.lastApplied()
 		in, err := r.c.Inbox(ctx, last)
@@ -183,7 +210,7 @@ func (n *Node) relayPull(ctx context.Context) (int, error) {
 			if err != nil {
 				return total, fmt.Errorf("peer status: %w", err)
 			}
-			var af ackFile
+			var af relayStatusMsg
 			if err := json.Unmarshal(raw, &af); err != nil {
 				return total, fmt.Errorf("peer status: %w", err)
 			}
@@ -197,6 +224,9 @@ func (n *Node) relayPull(ctx context.Context) (int, error) {
 			if af.Hello.Seed == seed {
 				n.notePeerRemote(af.Hello)
 				n.raiseAck(af.Applied)
+				r.mu.Lock()
+				r.peerTooBig = af.TooBig
+				r.mu.Unlock()
 			}
 		}
 		for _, s := range in.Segs {
@@ -246,6 +276,9 @@ func (n *Node) RelayPush(ctx context.Context) error {
 	if r.final || n.Status().Killed || n.selfRewound() {
 		return nil // a restored pos.db would resend seqs the peer already has
 	}
+	if n.backingOff() {
+		return errBackoff
+	}
 	now := n.Now()
 	if r.boxAt.IsZero() || now.Sub(r.boxAt) > 30*time.Second {
 		st, err := r.c.Outbox(ctx)
@@ -266,6 +299,12 @@ func (n *Node) RelayPush(ctx context.Context) error {
 	cursor := max(ack, r.box.PeerAck)
 	if r.box.Count > 0 && r.box.MinFrom <= cursor+1 && r.box.Held > cursor {
 		cursor = r.box.Held
+	}
+	if r.tooBig == cursor+1 && now.Sub(r.tooBigAt) < 10*time.Minute {
+		return n.relayStatus(ctx, false) // don't re-upload it every 250 ms
+	}
+	if r.tooBig != 0 && r.tooBig <= cursor {
+		r.tooBig = 0 // the peer got it another way
 	}
 	page := n.cfg.PageSize
 	for i := 0; i < 1000; i++ {
@@ -291,6 +330,17 @@ func (n *Node) RelayPush(ctx context.Context) error {
 			page /= 2
 			continue
 		}
+		if errors.Is(err, relay.ErrTooLarge) {
+			// One change alone is over the relay's limit (a huge image). Don't
+			// re-upload it every 250 ms; it still travels by LAN or OneDrive.
+			if r.tooBig != b.From {
+				n.log.Printf("relay: change %d is over the relay's size limit; it goes by LAN or OneDrive", b.From)
+			}
+			r.tooBig, r.tooBigAt = b.From, now
+			r.statusAt = time.Time{} // tell the peer now
+			n.relayStatus(ctx, false)
+			return nil
+		}
 		if err := n.relayCall(err); err != nil {
 			r.boxAt = time.Time{} // re-list before the next try
 			return err
@@ -310,13 +360,14 @@ func (n *Node) relayStatus(ctx context.Context, final bool) error {
 		return nil
 	}
 	r.statusAt = now
-	var af ackFile
+	var af relayStatusMsg
+	af.TooBig = r.tooBig
 	if final {
-		af = ackFile{Node: n.cfg.Node, Applied: n.peer.MaxSeq, Hello: *n.final}
+		af.ackFile = ackFile{Node: n.cfg.Node, Applied: n.peer.MaxSeq, Hello: *n.final}
 	} else {
 		n.Engine(func(e *rt.DB) error {
 			last, _ := e.LastSeq(n.cfg.Peer)
-			af = ackFile{Node: n.cfg.Node, Applied: last, Hello: n.helloLocked(e)}
+			af.ackFile = ackFile{Node: n.cfg.Node, Applied: last, Hello: n.helloLocked(e)}
 			return nil
 		})
 	}
@@ -349,6 +400,23 @@ func (n *Node) relayFinal() {
 	if err := n.relayStatus(ctx, true); err != nil {
 		n.log.Printf("relay: final status: %v", err)
 	}
+}
+
+// relayStatusMsg is the sealed status: the OneDrive ack file's facts, plus
+// a change this laptop can't get through the relay.
+type relayStatusMsg struct {
+	ackFile
+	TooBig int64 `json:"tooBig,omitempty"`
+}
+
+// peerNeedsShare: the peer flagged a change too large for the relay that
+// hasn't been applied here yet, so OneDrive is read even with the relay up.
+func (n *Node) peerNeedsShare() bool {
+	r := n.rl
+	r.mu.Lock()
+	tb := r.peerTooBig
+	r.mu.Unlock()
+	return tb > 0 && tb > n.lastApplied()
 }
 
 // relayStep pushes from the main loop (tests drive Step without Run).

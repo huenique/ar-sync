@@ -16,6 +16,13 @@ import (
 // ErrTooLarge: the relay refused a push for its size; send a smaller page.
 var ErrTooLarge = errors.New("relay: segment too large")
 
+// ErrAuth: the relay does not know this store or laptop, or the token is
+// wrong (stores.json not updated yet, or a wrong key).
+var ErrAuth = errors.New("relay: not authorized (store not in the relay config, or wrong key)")
+
+// ErrBusy: rate limited.
+var ErrBusy = errors.New("relay: too many requests")
+
 // Client talks to the relay for one laptop. It only ever sends ciphertext.
 type Client struct {
 	Base  string // e.g. https://mesh.silongstrategies.com/rtsync
@@ -59,13 +66,17 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 128<<20))
 	if err != nil {
 		return err
 	}
 	switch {
 	case resp.StatusCode == http.StatusRequestEntityTooLarge:
 		return ErrTooLarge
+	case resp.StatusCode == http.StatusUnauthorized:
+		return ErrAuth
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return ErrBusy
 	case resp.StatusCode == http.StatusNoContent:
 		return nil
 	case resp.StatusCode != http.StatusOK:

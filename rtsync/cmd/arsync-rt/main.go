@@ -133,9 +133,10 @@ func status(args []string) error {
 	last, _ := e.LastSeq(cfg.Peer)
 	ack, _ := e.GetMeta("ack." + cfg.Peer)
 	route, _ := e.GetMeta("route")
+	down, _ := e.GetMeta("relay_down_since")
 	out := map[string]any{"node": cfg.Node, "seed": e.SeedTag(), "schema": e.SchemaTag(),
 		"triggersOn": e.TriggersOn(), "appliedFromPeer": last, "peerAcked": ack,
-		"route": route, "relayUrl": cfg.RelayURL}
+		"route": route, "relayUrl": cfg.RelayURL, "relayDownSince": down}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(out)

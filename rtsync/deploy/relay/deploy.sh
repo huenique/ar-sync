@@ -18,6 +18,6 @@ ssh silong "cd /opt/rtsync-relay && docker build -q -t rtsync-relay:$ver . &&
     -p 127.0.0.1:47900:47900 \
     -v /var/lib/rtsync-relay/data:/data -v /etc/rtsync-relay:/config:ro \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --memory 128m --pids-limit 64 \
+    --memory 256m --pids-limit 64 \
     --log-opt max-size=10m --log-opt max-file=3 \
     rtsync-relay:$ver && sleep 1 && curl -fsS http://127.0.0.1:47900/v1/health"

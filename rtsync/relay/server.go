@@ -31,7 +31,7 @@ type Options struct {
 	Dir        string        // where ciphertext is kept (a docker volume)
 	ConfigPath string        // ServerConfig JSON; re-read when it changes
 	TTL        time.Duration // unacknowledged segments older than this are deleted (default 14 days)
-	MaxBody    int64         // largest push (default 8 MiB)
+	MaxBody    int64         // largest push (default 32 MiB)
 	QuotaBytes int64         // per store (default 512 MiB)
 	QuotaSegs  int           // per store (default 100000)
 	Rate       float64       // requests per second per laptop (default 20)
@@ -46,7 +46,7 @@ func (o *Options) defaults() {
 		o.TTL = 14 * 24 * time.Hour
 	}
 	if o.MaxBody == 0 {
-		o.MaxBody = 8 << 20
+		o.MaxBody = 32 << 20 // Product and ProductGroup carry an Image blob
 	}
 	if o.QuotaBytes == 0 {
 		o.QuotaBytes = 512 << 20
@@ -292,19 +292,21 @@ func (s *Server) auth(r *http.Request) (caller, error) {
 	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ip := clientIP(r)
-	fb := s.fails[ip]
-	if fb != nil && fb.tokens < 1 && s.opt.Now().Sub(fb.last) < 10*time.Minute {
-		return caller{}, errTooMany
-	}
 	nodes := s.cfg.Stores[id]
 	want, known := nodes[node]
 	if !ok || !known || subtle.ConstantTimeCompare([]byte(TokenHash(tok)), []byte(want)) != 1 {
+		// Only bad attempts count against an address: both laptops can sit
+		// behind one NAT, and a misconfigured one must not lock out the other.
+		// Tokens are 256-bit, so this is about noise, not guessing.
+		ip := clientIP(r)
+		fb := s.fails[ip]
 		if fb == nil {
 			fb = &bucket{}
 			s.fails[ip] = fb
 		}
-		fb.take(s.opt.Now(), 20.0/600, 20) // 20 bad tries, then one per 30 s
+		if !fb.take(s.opt.Now(), 20.0/600, 20) { // 20 bad tries, then one per 30 s
+			return caller{}, errTooMany
+		}
 		return caller{}, errAuth
 	}
 	ep := r.Header.Get("X-RT-Epoch")
