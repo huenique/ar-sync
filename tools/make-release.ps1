@@ -28,6 +28,15 @@ try {
 
     # Tracked, top-level runtime files only (no tests, tools or fixtures).
     $files = @(git ls-files | Where-Object { $_ -notmatch '/' -and ($_ -match '\.(ps1|psm1|md)$' -or $_ -in @('VERSION', 'config.example.json')) })
+    $exe = Join-Path $root 'rt\arsync-rt.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $exe) | Out-Null
+    Push-Location (Join-Path $root 'rtsync')
+    try {
+        $env:GOOS = 'windows'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
+        go build -trimpath -ldflags '-s -w' -o $exe ./cmd/arsync-rt
+        if ($LASTEXITCODE -ne 0) { throw 'go build of arsync-rt failed' }
+    } finally { Pop-Location }
+    $files += 'rt/arsync-rt.exe'
     Assert-ReleaseFiles -Paths $files
 
     $out = Join-Path $root 'dist'

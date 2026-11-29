@@ -12,7 +12,7 @@ Set-StrictMode -Version 2.0
 $script:FingerprintTables = @('Document', 'DocumentItem', 'Payment', 'Product', 'Customer', 'Stock', 'StartingCash', 'ZReport')
 $script:PerPcTables = @('ApplicationProperty', 'PosPrinterSelection', 'PosPrinterSelectionSettings', 'PosPrinterSettings',
     'PrintStation', 'PrintStationPosPrinterSelection', 'SecurityKey')
-$script:Actions = @('update-now', 'later', 'takeover')
+$script:Actions = @('update-now', 'later', 'takeover', 'restart-aronium', 'restart-later')
 $script:CounterBump = 500
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
@@ -404,6 +404,86 @@ function Start-Aronium {
     return $false
 }
 
+# ---------------------------------------------------------------- real-time sync (rtsync) hooks
+
+function Remove-RtSyncObjects {
+    # The real-time sidecar keeps its log, Id map and triggers inside pos.db (_rt_*). They belong
+    # to one laptop, so a copy published to OneDrive must not carry them: drop them from the copy.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Database)
+    $rows = @(Invoke-Sqlite -Config $Config -Database $Database -Sql "SELECT type || ' ' || name FROM sqlite_master WHERE name LIKE '\_rt\_%' ESCAPE '\' AND type IN ('trigger','table') ORDER BY type DESC;")
+    $sql = New-Object System.Text.StringBuilder
+    foreach ($r in $rows) {
+        if (-not $r) { continue }
+        $kind, $name = $r.Split(' ', 2)
+        if ($name -notmatch '^_rt_[A-Za-z0-9_]+$') { continue }
+        [void]$sql.AppendLine(('DROP {0} IF EXISTS [{1}];' -f $kind.ToUpperInvariant(), $name))
+    }
+    if ($sql.Length -gt 0) { Invoke-Sqlite -Config $Config -Database $Database -Sql $sql.ToString() | Out-Null }
+}
+
+function Get-RtLaterPath {
+    param([Parameter(Mandatory)][hashtable]$Config)
+    return (Join-Path $Config.stateDir 'rt-later.flag')
+}
+
+function Set-RtLater {
+    # The cashier clicked Later on "restart Aronium": the sidecar waits an hour before asking again.
+    param([Parameter(Mandatory)][hashtable]$Config)
+    if (-not (Test-Path -LiteralPath $Config.stateDir)) { New-Item -ItemType Directory -Force -Path $Config.stateDir | Out-Null }
+    Write-FileAtomic -Path (Get-RtLaterPath -Config $Config) -Text (Get-Date -Format 's')
+}
+
+function Invoke-RestartAronium {
+    # Restart Aronium so its selling screen loads the other laptop's product and price changes.
+    # Closes gracefully (never force-kills: it may be mid-sale) and reopens in its own folder.
+    param([Parameter(Mandatory)][hashtable]$Config)
+    if (@(Get-AroniumProcess -Config $Config).Count -gt 0) {
+        if (-not (Close-AroniumGracefully -Config $Config -TimeoutSeconds 30)) {
+            Show-SyncToast -Config $Config -Kind 'rt-prices' -Text 'Aronium did not close (a sale or dialog may be open). Finish it, then try Restart again.'
+            return 'busy'
+        }
+    }
+    [void](Start-Aronium -Config $Config)
+    Write-SyncLog -Config $Config -Message 'Aronium restarted to load changes from the other laptop.'
+    return 'restarted'
+}
+
+function Invoke-RtNotify {
+    # Called by the sidecar (rt-notify.ps1). Kind 'restart' restarts Aronium; anything else is a toast.
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][ValidatePattern('^[a-z-]{1,32}$')][string]$Kind,
+        [string]$Text = '',
+        [string[]]$Buttons = @()
+    )
+    if ($Kind -eq 'restart') { return (Invoke-RestartAronium -Config $Config) }
+    if ($Kind -eq 'rebaseline') {
+        # Real-time sync was turned off after a full exchange: this laptop's pos.db now holds the
+        # other laptop's sales too. Take it as the new baseline so it isn't paused as "sold here".
+        Set-BaselineStamp -Config $Config
+        Write-SyncLog -Config $Config -Message 'Real-time sync off: restore baseline reset to the current data.'
+        return 'rebaselined'
+    }
+    if ($Text.Length -gt 300) { $Text = $Text.Substring(0, 300) }
+    $ok = @($Buttons | Where-Object { $_ -in @('restart-aronium', 'restart-later') })
+    # A possible double stock entry stays on screen until someone has seen it, and each product
+    # gets its own toast: a delivery entered twice warns for many lines at once.
+    Show-SyncToast -Config $Config -Kind ('rt-' + $Kind) -Text $Text -Buttons $ok -Persistent:($Kind -in @('paused', 'killed', 'double-entry')) `
+        -Id (Get-RtToastId -Kind $Kind -Text $Text)
+    return 'shown'
+}
+
+function Get-RtToastId {
+    # Toast id for a sidecar notice. One per kind (a repeat replaces the old toast), except
+    # double-entry warnings: one per text, so different products stack and a repeat still replaces.
+    param([Parameter(Mandatory)][string]$Kind, [string]$Text = '')
+    $id = 'aronium-sync-rt-' + $Kind
+    if ($Kind -ne 'double-entry') { return $id }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text)) } finally { $sha.Dispose() }
+    return $id + '-' + (($h[0..5] | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
 function Show-ConfirmBox {
     # Yes/No box, topmost, with No as the default button. Returns $true only on Yes.
     param([Parameter(Mandatory)][string]$Text)
@@ -420,13 +500,14 @@ function Show-ConfirmBox {
 
 function Show-SyncToast {
     # Every toast is also written to sync.log (Focus Assist can hide toasts).
-    # Kind doubles as the toast id, so a repeat replaces the old toast instead of stacking.
+    # Kind doubles as the toast id (unless Id is given), so a repeat replaces the old toast instead of stacking.
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Kind,
         [Parameter(Mandatory)][string]$Text,
         [string[]]$Buttons = @(),
-        [switch]$Persistent
+        [switch]$Persistent,
+        [string]$Id = ''
     )
     Write-SyncLog -Config $Config -Level TOAST -Message ("[{0}] {1}" -f $Kind, $Text)
     if (-not (Get-Module -ListAvailable -Name BurntToast)) {
@@ -438,7 +519,7 @@ function Show-SyncToast {
         $texts = @((New-BTText -Text 'Aronium Sync'), (New-BTText -Text $Text))
         $binding = New-BTBinding -Children $texts
         $visual = New-BTVisual -BindingGeneric $binding
-        $labels = @{ 'update-now' = 'Update now'; 'later' = 'Later'; 'takeover' = 'Take over' }
+        $labels = @{ 'update-now' = 'Update now'; 'later' = 'Later'; 'takeover' = 'Take over'; 'restart-aronium' = 'Restart now'; 'restart-later' = 'Later' }
         $btns = @()
         foreach ($b in $Buttons) {
             if ($script:Actions -notcontains $b) { continue }
@@ -450,7 +531,8 @@ function Show-SyncToast {
         if ($btns.Count -gt 0) { $contentArgs.Actions = New-BTAction -Buttons $btns }
         if ($Persistent) { $contentArgs.Scenario = 'Reminder' }
         $content = New-BTContent @contentArgs
-        Submit-BTNotification -Content $content -UniqueIdentifier ('aronium-sync-' + $Kind)
+        if (-not $Id) { $Id = 'aronium-sync-' + $Kind }
+        Submit-BTNotification -Content $content -UniqueIdentifier $Id
     } catch {
         Write-SyncLog -Config $Config -Level WARN -Message ("Toast failed: " + $_.Exception.Message)
     }
@@ -519,6 +601,7 @@ function Invoke-Publish {
         if (-not (Test-Path -LiteralPath $Config.dbPath)) { throw "Aronium database not found at $($Config.dbPath)" }
         $tmp = Join-Path $Config.stateDir ('publish-' + [guid]::NewGuid().ToString('N') + '.db')
         Backup-SqliteDb -Config $Config -Source $Config.dbPath -Destination $tmp
+        Remove-RtSyncObjects -Config $Config -Database $tmp
         if (-not (Test-SqliteIntegrity -Config $Config -Database $tmp)) { throw 'integrity check failed on the backup copy' }
         $sha = Get-FileSha256 $tmp
         $fp = Get-DataFingerprint -Config $Config -Database $tmp
@@ -885,6 +968,10 @@ function Invoke-Check {
     if (-not $mutex) { Write-SyncLog -Config $Config -Message 'Check skipped: another sync step is running.'; return 'busy' }
     $incoming = $null
     try {
+        if (Test-RtActive -Config $Config) {
+            # Real-time sync owns pos.db on this laptop: a restore would wipe what it syncs.
+            return 'realtime'
+        }
         $share = Get-SharePaths -Config $Config
         $latest = Read-JsonFile $share.LatestJson
 
@@ -1068,7 +1155,7 @@ function Invoke-Takeover {
 # ---------------------------------------------------------------- protocol handler
 
 function ConvertTo-SyncAction {
-    # Strict whitelist. Returns 'update-now' | 'later' | 'takeover', or $null for anything else.
+    # Strict whitelist. Returns one of $script:Actions, or $null for anything else.
     param([AllowNull()][AllowEmptyString()][string]$Uri)
     if ([string]::IsNullOrEmpty($Uri) -or $Uri.Length -gt 64) { return $null }
     $m = [regex]::Match($Uri, '^(?i:aronium-sync):(?://)?([a-z-]+)/?$')
@@ -1092,6 +1179,8 @@ function Invoke-ProtocolAction {
         'update-now' { [void](Invoke-UpdateNow -Config $Config) }
         'later' { Set-LaterAction -Config $Config }
         'takeover' { [void](Invoke-Takeover -Config $Config) }
+        'restart-aronium' { [void](Invoke-RestartAronium -Config $Config) }
+        'restart-later' { Set-RtLater -Config $Config }
     }
     return $action
 }
@@ -1441,7 +1530,8 @@ function Get-SyncDefinitionHash {
     $script = if ($Config.role -eq 'seller') { Join-Path $AppDir 'publish.ps1' } else { Join-Path $AppDir 'check.ps1' }
     $s = (Get-SyncTaskXml -Role $Config.role -ScriptPath $script -UserId $user -Start $fixed) + "`n" +
     (Get-ProtocolCommand -HandlerScript (Join-Path $AppDir 'protocol-handler.ps1')) + "`n" +
-    (Get-UpdateTaskXml -ScriptPath (Join-Path $AppDir 'update.ps1') -UserId $user -Start $fixed)
+    (Get-UpdateTaskXml -ScriptPath (Join-Path $AppDir 'update.ps1') -UserId $user -Start $fixed) + "`n" +
+    (Get-RtTaskXml -ScriptPath (Join-Path $AppDir 'rt-run.ps1') -UserId $user -Start $fixed)
     $sha = [Security.Cryptography.SHA256]::Create()
     try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s))) -replace '-', '').ToLowerInvariant() }
     finally { $sha.Dispose() }
@@ -1577,7 +1667,7 @@ function Update-SyncRegistrations {
     $script = "`$ErrorActionPreference = 'Stop'`ntry {`nImport-Module $(ConvertTo-PsQuoted $psm) -Force`n" +
     "`$c = Get-SyncConfig -Path $(ConvertTo-PsQuoted $Config.configPath)`n" +
     "Register-SyncProtocol -HandlerScript $(ConvertTo-PsQuoted (Join-Path $AppDir 'protocol-handler.ps1'))`n" +
-    "Register-SyncTasks -Config `$c -Role `$c.role`nRegister-UpdateTask -Config `$c`nexit 0`n" +
+    "Register-SyncTasks -Config `$c -Role `$c.role`nRegister-UpdateTask -Config `$c`n[void](Register-RtTask -Config `$c)`nexit 0`n" +
     "} catch { [Console]::Error.WriteLine(`$_.Exception.Message); exit 1 }"
     $r = Invoke-PowerShellChild -Script $script
     if ($r.Code -ne 0) { throw ('Re-registering tasks failed: ' + (($r.Out -join ' ') -replace '\s+', ' ').Trim()) }
@@ -1776,6 +1866,172 @@ function New-ReleasePackage {
     $shaFile = $zip + '.sha256'
     [IO.File]::WriteAllText($shaFile, ("{0}  ar-sync-{1}.zip`n" -f $hash, $Version), (New-Object Text.UTF8Encoding $false))
     return @{ Zip = $zip; Sha256File = $shaFile; Hash = $hash }
+}
+
+# ---------------------------------------------------------------- real-time sync (arsync-rt)
+
+$script:RtTaskName = 'AroniumSync RT'
+
+function Get-RtConfigPath {
+    param([Parameter(Mandatory)][hashtable]$Config)
+    return (Join-Path (Split-Path -Parent $Config.configPath) 'rt.json')
+}
+
+function Test-RtActive {
+    # True once real-time sync is set up on this laptop (rt.json exists). From then on the
+    # one-way restore never runs here; going back means arsync-rt kill, then removing rt.json.
+    param([Parameter(Mandatory)][hashtable]$Config)
+    return (Test-Path -LiteralPath (Get-RtConfigPath -Config $Config))
+}
+
+function Get-RtGoLiveDir {
+    param([Parameter(Mandatory)][hashtable]$Config)
+    return (Join-Path $Config.oneDriveFolder 'rt-golive')
+}
+
+function New-RtKey {
+    $b = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($b) } finally { $rng.Dispose() }
+    return (($b | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function Initialize-RtConfig {
+    # Writes rt.json for this laptop and returns its path, or $null while it cannot yet: the
+    # till waits for the key the office laptop puts in OneDrive\aronium\rt-golive\key.txt.
+    # The key never leaves the two laptops and their OneDrive. settings.json in the same folder
+    # may carry relayUrl; it is picked up on every start.
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $path = Get-RtConfigPath -Config $Config
+    $dir = Get-RtGoLiveDir -Config $Config
+    $keyFile = Join-Path $dir 'key.txt'
+    $settings = Read-JsonFile (Join-Path $dir 'settings.json')
+    $old = Read-JsonFile $path
+    $key = $null
+    if ($old -and $old.key) { $key = [string]$old.key }
+    elseif (Test-Path -LiteralPath $keyFile) { $key = ([IO.File]::ReadAllText($keyFile)).Trim() }
+    elseif ($Config.role -eq 'reader') {
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $key = New-RtKey
+        Write-FileAtomic -Path $keyFile -Text $key
+        Write-SyncLog -Config $Config -Message 'Real-time sync: made the shared key for the two laptops.'
+    }
+    if (-not $key -or $key -notmatch '^[0-9a-f]{64}$') { return $null }
+    $appDir = Split-Path -Parent $Config.configPath
+    $till = ($Config.role -eq 'seller')
+    $rt = [ordered]@{
+        node         = $(if ($till) { 'A' } else { 'B' })
+        peer         = $(if ($till) { 'B' } else { 'A' })
+        role         = $(if ($till) { 'till' } else { 'office' })
+        dbPath       = $Config.dbPath
+        listen       = '127.0.0.1:47800'
+        peerUrls     = @()
+        key          = $key
+        shareDir     = $Config.oneDriveFolder
+        aroniumImage = ([string]$Config.aroniumProcessName + '.exe')
+        notifyCmd    = @((Get-PowerShellExe), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $appDir 'rt-notify.ps1'))
+        laterFile    = (Join-Path $Config.stateDir 'rt-later.flag')
+        openHour     = [int](([string]$Config.shopHours.open).Split(':')[0])
+    }
+    if ($settings -and $settings.relayUrl) { $rt['relayUrl'] = [string]$settings.relayUrl }
+    elseif ($old -and $old.relayUrl) { $rt['relayUrl'] = [string]$old.relayUrl }
+    $json = $rt | ConvertTo-Json -Depth 4
+    $cur = $(if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllText($path) } else { '' })
+    if ($cur -ne $json) { Write-FileAtomic -Path $path -Text $json }
+    return $path
+}
+
+function Get-RtTaskXml {
+    # The real-time sidecar's supervisor (rt-run.ps1): at logon, and every 15 minutes in case it
+    # stopped. One instance at a time, no time limit.
+    param([Parameter(Mandatory)][string]$ScriptPath, [Parameter(Mandatory)][string]$UserId, [datetime]$Start = (Get-Date).Date)
+    $esc = { param($s) [System.Security.SecurityElement]::Escape([string]$s) }
+    $startStr = $Start.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    $cmdArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $ScriptPath
+    return @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Aronium Sync (real-time)</Description></RegistrationInfo>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition><Interval>PT15M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <StartBoundary>$startStr</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+    <LogonTrigger><Enabled>true</Enabled><UserId>$(& $esc $UserId)</UserId><Delay>PT1M</Delay></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$(& $esc $UserId)</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$(& $esc (Get-PowerShellExe))</Command>
+      <Arguments>$(& $esc $cmdArgs)</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+}
+
+function Register-RtTask {
+    # Registers and starts the real-time supervisor when this install carries arsync-rt.
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $appDir = Split-Path -Parent $Config.configPath
+    if (-not (Test-Path -LiteralPath (Join-Path $appDir 'rt\arsync-rt.exe'))) { return $false }
+    $user = '{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME
+    $xml = Get-RtTaskXml -ScriptPath (Join-Path $appDir 'rt-run.ps1') -UserId $user
+    Register-ScheduledTask -TaskName $script:RtTaskName -Xml $xml -Force -ErrorAction Stop | Out-Null
+    Start-ScheduledTask -TaskName $script:RtTaskName -ErrorAction SilentlyContinue
+    return $true
+}
+
+function Confirm-RtTask {
+    # Called by publish.ps1 and check.ps1 (new code on every run): registers the real-time task
+    # when this install carries arsync-rt but the task is missing (an update from an older
+    # version re-registers tasks with the older code). Never throws.
+    param([Parameter(Mandatory)][hashtable]$Config)
+    try {
+        $appDir = Split-Path -Parent $Config.configPath
+        if (-not (Test-Path -LiteralPath (Join-Path $appDir 'rt\arsync-rt.exe'))) { return 'no-sidecar' }
+        if (Get-ScheduledTask -TaskName $script:RtTaskName -ErrorAction SilentlyContinue) { return 'present' }
+        [void](Register-RtTask -Config $Config)
+        Write-SyncLog -Config $Config -Message 'Real-time sync: registered and started the AroniumSync RT task.'
+        return 'registered'
+    } catch {
+        Write-SyncLog -Config $Config -Level WARN -Message ('Real-time task not registered: ' + $_.Exception.Message)
+        return 'failed'
+    }
+}
+
+function Get-RtBinary {
+    # The sidecar runs from a copy named after its hash, so an update can replace
+    # rt\arsync-rt.exe while the old one is still running.
+    param([Parameter(Mandatory)][string]$AppDir)
+    $src = Join-Path $AppDir 'rt\arsync-rt.exe'
+    if (-not (Test-Path -LiteralPath $src)) { return $null }
+    $sha = Get-FileSha256 $src
+    $binDir = Join-Path $AppDir 'rtbin'
+    if (-not (Test-Path -LiteralPath $binDir)) { New-Item -ItemType Directory -Force -Path $binDir | Out-Null }
+    $bin = Join-Path $binDir ('arsync-rt-' + $sha.Substring(0, 12) + '.exe')
+    if (-not (Test-Path -LiteralPath $bin)) {
+        Copy-Item -LiteralPath $src -Destination ($bin + '.part') -Force
+        Move-Item -LiteralPath ($bin + '.part') -Destination $bin -Force
+    }
+    return $bin
 }
 
 Export-ModuleMember -Function *-*

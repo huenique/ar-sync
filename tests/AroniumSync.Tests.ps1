@@ -682,6 +682,8 @@ Describe 'Protocol handler' {
         @{ Uri = 'aronium-sync:takeover'; Want = 'takeover' }
         @{ Uri = 'aronium-sync://takeover/'; Want = 'takeover' }
         @{ Uri = 'ARONIUM-SYNC:later'; Want = 'later' }
+        @{ Uri = 'aronium-sync:restart-aronium'; Want = 'restart-aronium' }
+        @{ Uri = 'aronium-sync:restart-later'; Want = 'restart-later' }
     ) {
         ConvertTo-SyncAction -Uri $Uri | Should -Be $Want
     }
@@ -1210,5 +1212,114 @@ Describe 'Self-update guards' {
         $x.Task.Triggers.LogonTrigger.Delay | Should -Be 'PT10M'
         $x.Task.Principals.Principal.LogonType | Should -Be 'InteractiveToken'
         $x.Task.Actions.Exec.Arguments | Should -Match 'update\.ps1'
+    }
+}
+
+Describe 'Real-time sync hooks (<Kind> DB)' -ForEach $Cases {
+    BeforeEach {
+        Initialize-Mocks
+        $L = New-TwoLaptops -Kind $Kind
+        $A = $L.A
+    }
+
+    It 'publishes a copy without the sidecar''s _rt_ tables and triggers' {
+        $sql = "CREATE TABLE _rt_meta(k TEXT PRIMARY KEY, v TEXT); INSERT INTO _rt_meta VALUES('node','A'); " +
+            "CREATE TABLE _rt_log(seq INTEGER PRIMARY KEY, tbl TEXT); " +
+            "CREATE TRIGGER _rt_Product_I AFTER INSERT ON Product BEGIN INSERT INTO _rt_log(tbl) VALUES('Product'); END;"
+        Invoke-Sqlite -Config $A -Database $A.dbPath -Sql $sql | Out-Null
+        Invoke-Publish -Config $A -Now $Now -HostName 'LAPTOP-A' | Should -Be 'published'
+        $latestDb = Join-Path $A.oneDriveFolder 'latest.db'
+        $q = "SELECT count(*) FROM sqlite_master WHERE name LIKE '\_rt\_%' ESCAPE '\';"
+        @(Invoke-Sqlite -Config $A -Database $latestDb -ReadOnly -Sql $q)[0] | Should -Be '0'
+        @(Invoke-Sqlite -Config $A -Database $A.dbPath -ReadOnly -Sql $q)[0] | Should -Be '3'
+        Test-SqliteIntegrity -Config $A -Database $latestDb | Should -BeTrue
+    }
+
+    It 'Restart now closes Aronium gracefully and reopens it' {
+        Mock Get-AroniumProcess -ModuleName AroniumSync { [pscustomobject]@{ Id = 1 } }
+        Invoke-ProtocolAction -Config $A -Uri 'aronium-sync:restart-aronium' | Should -Be 'restart-aronium'
+        Should -Invoke Close-AroniumGracefully -ModuleName AroniumSync -Times 1 -Exactly
+        Should -Invoke Start-Aronium -ModuleName AroniumSync -Times 1 -Exactly
+    }
+
+    It 'does not reopen Aronium when it will not close' {
+        Mock Get-AroniumProcess -ModuleName AroniumSync { [pscustomobject]@{ Id = 1 } }
+        Mock Close-AroniumGracefully -ModuleName AroniumSync { $false }
+        Invoke-RestartAronium -Config $A | Should -Be 'busy'
+        Should -Invoke Start-Aronium -ModuleName AroniumSync -Times 0 -Exactly
+    }
+
+    It 'Later writes the flag the sidecar reads' {
+        Invoke-ProtocolAction -Config $A -Uri 'aronium-sync:restart-later' | Should -Be 'restart-later'
+        Test-Path -LiteralPath (Get-RtLaterPath -Config $A) | Should -BeTrue
+    }
+
+    It 'the notify hook shows toasts with only the restart buttons' {
+        Invoke-RtNotify -Config $A -Kind 'prices' -Text 'x' -Buttons @('restart-aronium', 'takeover', 'restart-later') | Should -Be 'shown'
+        Should -Invoke Show-SyncToast -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'rt-prices' -and ($Buttons -join ',') -eq 'restart-aronium,restart-later' }
+        { Invoke-RtNotify -Config $A -Kind 'bad kind;' -Text 'x' } | Should -Throw
+    }
+
+    It 'shows a possible double stock entry as a toast that stays, with no buttons' {
+        $t = "Possible double entry: PVC 1/2'' elbow +2 was entered on both laptops. Check stock."
+        Invoke-RtNotify -Config $A -Kind 'double-entry' -Text $t | Should -Be 'shown'
+        $id = Get-RtToastId -Kind 'double-entry' -Text $t
+        Should -Invoke Show-SyncToast -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'rt-double-entry' -and $Text -eq $t -and $Persistent -and @($Buttons).Count -eq 0 -and $Id -eq $id }
+        Invoke-RtNotify -Config $A -Kind 'prices' -Text 'x' | Should -Be 'shown'
+        Should -Invoke Show-SyncToast -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'rt-prices' -and -not $Persistent -and $Id -eq 'aronium-sync-rt-prices' }
+    }
+
+    It 'gives each double-entry product its own toast, so a delivery entered twice shows every line' {
+        $nail = Get-RtToastId -Kind 'double-entry' -Text 'Possible double entry: Nail +2 was entered on both laptops. Check stock.'
+        $rebar = Get-RtToastId -Kind 'double-entry' -Text 'Possible double entry: Rebar +5 was entered on both laptops. Check stock.'
+        $nail | Should -Match '^aronium-sync-rt-double-entry-[0-9a-f]{12}$'
+        $rebar | Should -Not -Be $nail
+        Get-RtToastId -Kind 'double-entry' -Text 'Possible double entry: Nail +2 was entered on both laptops. Check stock.' | Should -Be $nail
+        Get-RtToastId -Kind 'prices' -Text 'a' | Should -Be (Get-RtToastId -Kind 'prices' -Text 'b')
+    }
+
+    It 'never restores over pos.db once real-time sync is set up on the viewing laptop' {
+        $B = $L.B
+        Invoke-Publish -Config $A -Now $Now -HostName 'LAPTOP-A' | Should -Be 'published'
+        Set-Content -LiteralPath (Get-RtConfigPath -Config $B) -Value '{}'
+        $before = Get-FileSha256 $B.dbPath
+        Invoke-Check -Config $B -Now $Now | Should -Be 'realtime'
+        Get-FileSha256 $B.dbPath | Should -Be $before
+    }
+
+    It 'the office laptop makes the shared key; the till waits for it, then both write rt.json' {
+        $B = $L.B
+        Initialize-RtConfig -Config $A | Should -BeNullOrEmpty
+        $pb = Initialize-RtConfig -Config $B
+        $kb = (Read-JsonFile $pb).key
+        $kb | Should -Match '^[0-9a-f]{64}$'
+        $pa = Initialize-RtConfig -Config $A
+        $ra = Read-JsonFile $pa
+        $ra.key | Should -Be $kb
+        $ra.node | Should -Be 'A'
+        $ra.role | Should -Be 'till'
+        $ra.listen | Should -Be '127.0.0.1:47800'
+        (Read-JsonFile $pb).role | Should -Be 'office'
+        Write-JsonFile -Path (Join-Path (Get-RtGoLiveDir -Config $A) 'settings.json') -Object @{ relayUrl = 'https://relay.example/rt' }
+        (Read-JsonFile (Initialize-RtConfig -Config $A)).relayUrl | Should -Be 'https://relay.example/rt'
+        (Read-JsonFile (Initialize-RtConfig -Config $A)).key | Should -Be $kb
+    }
+
+    It 'the real-time task runs hidden, at logon and every 15 minutes, with no time limit' {
+        $x = [xml](Get-RtTaskXml -ScriptPath 'C:\x\rt-run.ps1' -UserId 'PC\u')
+        $x.Task.Settings.ExecutionTimeLimit | Should -Be 'PT0S'
+        $x.Task.Settings.MultipleInstancesPolicy | Should -Be 'IgnoreNew'
+        $x.Task.Triggers.TimeTrigger.Repetition.Interval | Should -Be 'PT15M'
+        $x.Task.Actions.Exec.Arguments | Should -Match 'WindowStyle Hidden'
+    }
+
+    It 'after real-time sync is turned off, the viewing laptop takes its data as the new baseline' {
+        $B = $L.B
+        Add-TestSale -Database $B.dbPath
+        Invoke-RtNotify -Config $B -Kind 'rebaseline' | Should -Be 'rebaselined'
+        (Test-Divergence -Config $B -Latest $null).Diverged | Should -BeFalse
     }
 }
