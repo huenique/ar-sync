@@ -1,5 +1,22 @@
 # Go-live runbook: real-time two-way sync
 
+> **As built (v1.1.x), go-live is unattended.** The manual steps below are the fallback.
+>
+> 1. **Office laptop (B):** `arsync-rt golive-pack` freezes B's own changes into `OneDriveroniumt-golive` (office.db, base.db, stamp.json, office.json). B's ar-sync then makes the shared key (`key.txt`) and starts the "AroniumSync RT" task, which waits.
+> 2. **Till (A):** the release reaches A at logon plus 10 minutes, or at 03:00. Its publish run registers the RT task. The sidecar then:
+>    - backs up `pos.db`
+>    - adds B's Aronium-module schema
+>    - merges B's changes in one short write, with B's receipts that reuse a till number renumbered from 500001
+>    - leaves a pending till restart if products or prices changed
+>    - publishes `till.db` for B
+>
+>    Aronium is never closed. If a check fails, nothing is written and `status-A.json` says why.
+> 3. **B** takes `till.db` the next time Aronium is closed on it. It keeps its own printer and license tables, sets its receipt counter to the 500000 block, and deletes the shop data and key from OneDrive.
+> 4. **Both laptops** write an Id-free digest when idle. `verify-result.json` says whether they match.
+>
+> Progress is in `rt-golive\status-A.json` and `status-B.json`. The one-way publish keeps running on A as a fallback. B never restores once `rt.json` exists.
+
+
 **When:** after hours only (the shop is open 08:00–18:00 Mon–Sat, Asia/Manila). Allow 2 hours. If it isn't finished by 07:00, roll back (section 8).
 
 | | A: till | B: office |

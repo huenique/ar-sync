@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -104,6 +105,12 @@ func run(args []string) error {
 		w = f
 	}
 	lg := log.New(w, cfg.Node+" ", log.LstdFlags)
+	// One sidecar per laptop: the lock is a loopback port held for the whole run.
+	lock, err := net.Listen("tcp", "127.0.0.1:47801")
+	if err != nil {
+		return fmt.Errorf("another arsync-rt is already running here (%v)", err)
+	}
+	defer lock.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if !node.Seeded(cfg.DBPath) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.2
+
+- The real-time sidecar refuses to start a second copy on the same laptop. It holds 127.0.0.1:47801 while it runs.
+
 ## v1.1.1
 
 - **Fix:** the real-time supervisor (`rt-run.ps1`) failed on every restart check after its first, because `rt.json` has no `relayUrl` yet. The sidecar kept running, but would not have been restarted if it stopped.
