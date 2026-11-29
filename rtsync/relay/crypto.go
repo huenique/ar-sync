@@ -76,6 +76,13 @@ func (k *Keys) Token(node string) string {
 	return hex.EncodeToString(derive(k.secret, "auth:"+node, 32))
 }
 
+// Epoch names one seeding of the two databases. Mailboxes are kept per
+// epoch, so after both laptops are seeded again nothing left on the relay
+// from the old seeding (segments, status, acks) is mixed with the new one.
+func (k *Keys) Epoch(seedTag string) string {
+	return hex.EncodeToString(derive(k.secret, "epoch:"+seedTag, 8))
+}
+
 // TokenHash is what the relay's config holds for a token.
 func TokenHash(token string) string {
 	h := sha256.Sum256([]byte(token))

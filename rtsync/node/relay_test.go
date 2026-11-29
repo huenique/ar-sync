@@ -202,6 +202,7 @@ func TestRelayWrongKeyOrForgedSegmentRejected(t *testing.T) {
 	b.n.cfg.Key = testKey
 	b.n.initRelay()
 	forger, _ := relay.NewClient(rr.ts.URL, testKey, "A")
+	forger.Epoch = b.n.rl.c.Epoch
 	wrong, _ := relay.Derive("ffffffffffffffffffffffffffffffff")
 	body, _ := json.Marshal(rt.Batch{Origin: "A", From: 1, To: 1})
 	sealed, _ := wrong.Seal("A", "seg", 1, 1, body)

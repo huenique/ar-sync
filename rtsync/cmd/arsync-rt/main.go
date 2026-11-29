@@ -5,6 +5,7 @@
 //	arsync-rt status -config rt.json         print sync state as JSON
 //	arsync-rt kill   -config rt.json [-both] turn real-time sync off (one-writer sync resumes)
 //	arsync-rt relay-creds -config rt.json   print the relay config entry (no key in it)
+//	arsync-rt relay-reset -config rt.json   clear this seeding's relay mailboxes (after a reseed)
 package main
 
 import (
@@ -39,6 +40,8 @@ func main() {
 		err = kill(os.Args[2:])
 	case "relay-creds":
 		err = relayCreds(os.Args[2:])
+	case "relay-reset":
+		err = relayReset(os.Args[2:])
 	default:
 		usage()
 	}
@@ -49,7 +52,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: arsync-rt seed -db PATH -node NAME | run -config FILE | status -config FILE | kill -config FILE [-both] | relay-creds -config FILE")
+	fmt.Fprintln(os.Stderr, "usage: arsync-rt seed -db PATH -node NAME | run -config FILE | status -config FILE | kill -config FILE [-both] | relay-creds -config FILE | relay-reset -config FILE")
 	os.Exit(2)
 }
 
@@ -190,4 +193,36 @@ func relayCreds(args []string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(map[string]any{"stores": entry})
+}
+
+// relayReset clears both laptops' mailboxes for this database's seeding on the
+// relay. Run it once on one laptop after both were seeded again, before the
+// sidecars start, in case the new seed tag equals the old one.
+func relayReset(args []string) error {
+	fs := flag.NewFlagSet("relay-reset", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	fs.Parse(args)
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if cfg.RelayURL == "" {
+		return fmt.Errorf("no relayUrl in %s", *cfgPath)
+	}
+	e, err := rt.Open(cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	tag := e.SeedTag()
+	e.Close()
+	c, err := relay.NewClient(cfg.RelayURL, cfg.Key, cfg.Node)
+	if err != nil {
+		return err
+	}
+	c.Epoch = c.Keys.Epoch(tag)
+	if err := c.Reset(context.Background()); err != nil {
+		return err
+	}
+	fmt.Println("relay mailboxes cleared for seed", tag)
+	return nil
 }

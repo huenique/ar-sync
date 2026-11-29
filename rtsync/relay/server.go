@@ -82,13 +82,14 @@ func (s seg) file() string { return fmt.Sprintf("seg-%012d-%012d.bin", s.from, s
 // box is one laptop's outbox: its sealed segments, how far its peer has
 // applied them, and its latest sealed status.
 type box struct {
-	segs []seg
-	ack  int64 // the peer's applied seq for this outbox (plaintext; only used to delete)
+	touched time.Time
+	segs    []seg
+	ack     int64 // the peer's applied seq for this outbox (plaintext; only used to delete)
 }
 
 type store struct {
-	boxes  map[string]*box
-	notify chan struct{} // closed and replaced on every push
+	boxes  map[string]*box // by node + "." + epoch
+	notify chan struct{}   // closed and replaced on every push
 }
 
 // Server is the relay. It never decrypts anything and logs no payloads.
@@ -105,6 +106,8 @@ type Server struct {
 
 var idRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 var nodeRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+var epochRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
+var boxRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}\.[0-9a-f]{16}$`)
 var segRe = regexp.MustCompile(`^seg-(\d{12})-(\d{12})\.bin$`)
 
 // NewServer loads the config and whatever ciphertext is already on disk.
@@ -177,10 +180,10 @@ func (s *Server) load() error {
 		st := s.storeLocked(se.Name())
 		nodes, _ := os.ReadDir(filepath.Join(s.opt.Dir, se.Name()))
 		for _, ne := range nodes {
-			if !ne.IsDir() || !nodeRe.MatchString(ne.Name()) {
+			if !ne.IsDir() || !boxRe.MatchString(ne.Name()) {
 				continue
 			}
-			b := &box{}
+			b := &box{touched: s.opt.Now()}
 			st.boxes[ne.Name()] = b
 			dir := filepath.Join(s.opt.Dir, se.Name(), ne.Name())
 			if raw, err := os.ReadFile(filepath.Join(dir, "ack")); err == nil {
@@ -224,16 +227,18 @@ func (s *Server) storeLocked(id string) *store {
 	return st
 }
 
-func (st *store) box(node string) *box {
-	b := st.boxes[node]
+// box returns a mailbox, marking it used.
+func (s *Server) box(st *store, key string) *box {
+	b := st.boxes[key]
 	if b == nil {
 		b = &box{}
-		st.boxes[node] = b
+		st.boxes[key] = b
 	}
+	b.touched = s.opt.Now()
 	return b
 }
 
-func (s *Server) dir(id, node string) string { return filepath.Join(s.opt.Dir, id, node) }
+func (s *Server) dir(id, box string) string { return filepath.Join(s.opt.Dir, id, box) }
 
 // ---------------------------------------------------------------- limits
 
@@ -264,7 +269,9 @@ func clientIP(r *http.Request) string {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	// nginx on the host reaches the container from the docker bridge, so a
+	// loopback or private peer is the proxy and X-Real-IP is the client.
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
 		if x := r.Header.Get("X-Real-IP"); x != "" {
 			return x
 		}
@@ -274,7 +281,9 @@ func clientIP(r *http.Request) string {
 
 // ---------------------------------------------------------------- auth
 
-type caller struct{ store, node, peer string }
+// caller: box and peerBox are the node's and its peer's mailbox in the
+// caller's epoch.
+type caller struct{ store, node, peer, box, peerBox string }
 
 var errAuth = errors.New("not authorized")
 
@@ -298,12 +307,20 @@ func (s *Server) auth(r *http.Request) (caller, error) {
 		fb.take(s.opt.Now(), 20.0/600, 20) // 20 bad tries, then one per 30 s
 		return caller{}, errAuth
 	}
+	ep := r.Header.Get("X-RT-Epoch")
+	if ep == "" {
+		ep = "0000000000000000"
+	}
+	if !epochRe.MatchString(ep) {
+		return caller{}, errAuth
+	}
 	c := caller{store: id, node: node}
 	for n := range nodes {
 		if n != node {
 			c.peer = n
 		}
 	}
+	c.box, c.peerBox = node+"."+ep, c.peer+"."+ep
 	k := id + "/" + node
 	b := s.buckets[k]
 	if b == nil {
@@ -364,6 +381,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/inbox", s.authed(s.getInbox))
 	mux.HandleFunc("PUT /v1/status", s.authed(s.putStatus))
 	mux.HandleFunc("GET /v1/wait", s.authed(s.wait))
+	mux.HandleFunc("DELETE /v1/epoch", s.authed(s.resetEpoch))
 	return mux
 }
 
@@ -414,7 +432,7 @@ func (s *Server) putSeg(w http.ResponseWriter, r *http.Request, c caller) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.storeLocked(c.store)
-	b := st.box(c.node)
+	b := s.box(st, c.box)
 	if to <= b.ack {
 		writeJSON(w, b.state()) // the peer already has it
 		return
@@ -432,7 +450,7 @@ func (s *Server) putSeg(w http.ResponseWriter, r *http.Request, c caller) {
 		http.Error(w, "store quota full", http.StatusInsufficientStorage)
 		return
 	}
-	dir := s.dir(c.store, c.node)
+	dir := s.dir(c.store, c.box)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return
@@ -461,7 +479,7 @@ func (s *Server) putSeg(w http.ResponseWriter, r *http.Request, c caller) {
 
 func (s *Server) getOutbox(w http.ResponseWriter, r *http.Request, c caller) {
 	s.mu.Lock()
-	st := s.storeLocked(c.store).box(c.node).state()
+	st := s.box(s.storeLocked(c.store), c.box).state()
 	s.mu.Unlock()
 	writeJSON(w, st)
 }
@@ -478,8 +496,9 @@ func (s *Server) getInbox(w http.ResponseWriter, r *http.Request, c caller) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.storeLocked(c.store)
-	b := st.box(c.peer)
-	dir := s.dir(c.store, c.peer)
+	b := s.box(st, c.peerBox)
+	s.box(st, c.box) // the caller's own box is in use too
+	dir := s.dir(c.store, c.peerBox)
 	if after > b.ack {
 		b.ack = after
 		os.MkdirAll(dir, 0o700)
@@ -530,8 +549,8 @@ func (s *Server) putStatus(w http.ResponseWriter, r *http.Request, c caller) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.storeLocked(c.store).box(c.node)
-	dir := s.dir(c.store, c.node)
+	s.box(s.storeLocked(c.store), c.box)
+	dir := s.dir(c.store, c.box)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return
@@ -540,6 +559,20 @@ func (s *Server) putStatus(w http.ResponseWriter, r *http.Request, c caller) {
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return
 	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// resetEpoch deletes both laptops' mailboxes in the caller's epoch. Used once
+// after both laptops are seeded again with an unchanged seed tag.
+func (s *Server) resetEpoch(w http.ResponseWriter, r *http.Request, c caller) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.storeLocked(c.store)
+	for _, k := range []string{c.box, c.peerBox} {
+		os.RemoveAll(s.dir(c.store, k))
+		delete(st.boxes, k)
+	}
+	s.opt.Log.Printf("store %s: %s reset its epoch", short(c.store), c.node)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -570,7 +603,7 @@ func (s *Server) wait(w http.ResponseWriter, r *http.Request, c caller) {
 	for {
 		s.mu.Lock()
 		st := s.storeLocked(c.store)
-		ready := st.box(c.peer).state().Held > after
+		ready := s.box(st, c.peerBox).state().Held > after
 		ch := st.notify
 		s.mu.Unlock()
 		if ready {
@@ -620,6 +653,11 @@ func (s *Server) Sweep() {
 			b.segs = keep
 			if n > 0 {
 				s.opt.Log.Printf("store %s: %d of %s's segment(s) expired unacknowledged", short(id), n, node)
+			}
+			if len(b.segs) == 0 && b.touched.Before(cut) {
+				// an old seeding nobody uses any more: drop its ack and status
+				os.RemoveAll(s.dir(id, node))
+				delete(st.boxes, node)
 			}
 		}
 	}

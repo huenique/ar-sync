@@ -211,7 +211,7 @@ func TestServerStoreForwardAckDelete(t *testing.T) {
 	if len(in.Segs) != 1 || in.Segs[0].From != 11 {
 		t.Fatalf("after ack 10: %+v", in.Segs)
 	}
-	files, _ := filepath.Glob(filepath.Join(r.dir, r.keys.StoreID, "A", "seg-*"))
+	files, _ := filepath.Glob(filepath.Join(r.dir, r.keys.StoreID, "A.0000000000000000", "seg-*"))
 	if len(files) != 1 {
 		t.Fatalf("files on disk after ack: %v", files)
 	}
@@ -239,6 +239,47 @@ func TestServerStoreForwardAckDelete(t *testing.T) {
 	a2, _ := NewClient(ts2.URL, key1, "A")
 	if st, _ := a2.Outbox(ctx); st.PeerAck != 10 || st.Held != 20 {
 		t.Fatalf("state after restart: %+v", st)
+	}
+}
+
+// Mailboxes are per epoch (one seeding): a new seeding sees nothing of the
+// old one, and an old epoch nobody uses is cleared after the TTL.
+func TestServerEpochsAreSeparate(t *testing.T) {
+	r := newRig(t, Options{})
+	ctx := context.Background()
+	r.push(t, 1, 10, "old seeding")
+	r.b.Inbox(ctx, 5) // B acked 5 in the old epoch
+	ea, eb := *r.a, *r.b
+	ea.Epoch, eb.Epoch = r.keys.Epoch("seed-2"), r.keys.Epoch("seed-2")
+	if st, _ := ea.Outbox(ctx); st.Count != 0 || st.PeerAck != 0 {
+		t.Fatalf("new epoch sees old state: %+v", st)
+	}
+	sealed, _ := r.keys.Seal("A", "seg", 1, 3, []byte("new"))
+	if st, err := ea.Push(ctx, 1, 3, sealed); err != nil || st.Count != 1 {
+		t.Fatalf("push in new epoch (old ack was 5): %+v %v", st, err)
+	}
+	in, _ := eb.Inbox(ctx, 0)
+	if len(in.Segs) != 1 || in.Segs[0].To != 3 {
+		t.Fatalf("new epoch inbox: %+v", in.Segs)
+	}
+	r.clk.add(15 * 24 * time.Hour)
+	r.srv.Sweep()
+	if d, _ := filepath.Glob(filepath.Join(r.dir, r.keys.StoreID, "*.0000000000000000")); len(d) != 0 {
+		t.Fatalf("old epoch left: %v", d)
+	}
+	if _, err := ea.Outbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := eb.Reset(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := ea.Outbox(ctx); st.Count != 0 {
+		t.Fatalf("after reset: %+v", st)
+	}
+	bad := *r.a
+	bad.Epoch = "not-hex"
+	if _, err := bad.Outbox(ctx); err == nil {
+		t.Fatal("bad epoch accepted")
 	}
 }
 

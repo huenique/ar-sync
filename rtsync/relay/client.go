@@ -21,6 +21,7 @@ type Client struct {
 	Base  string // e.g. https://mesh.silongstrategies.com/rtsync
 	Keys  *Keys
 	Node  string
+	Epoch string // Keys.Epoch of the seed tag; "" for none
 	HTTP  *http.Client
 	token string
 }
@@ -46,6 +47,9 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 	}
 	req.Header.Set("X-RT-Store", c.Keys.StoreID)
 	req.Header.Set("X-RT-Node", c.Node)
+	if c.Epoch != "" {
+		req.Header.Set("X-RT-Epoch", c.Epoch)
+	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/octet-stream")
@@ -95,6 +99,11 @@ func (c *Client) Inbox(ctx context.Context, after int64) (Inbox, error) {
 // PutStatus replaces this laptop's sealed status.
 func (c *Client) PutStatus(ctx context.Context, sealed []byte) error {
 	return c.do(ctx, "PUT", "/v1/status", sealed, nil)
+}
+
+// Reset deletes both laptops' mailboxes in this client's epoch.
+func (c *Client) Reset(ctx context.Context) error {
+	return c.do(ctx, "DELETE", "/v1/epoch", nil, nil)
 }
 
 // Wait blocks until the peer has pushed past after, or the timeout passes.

@@ -68,6 +68,7 @@ func (n *Node) initRelay() error {
 	if err != nil {
 		return err
 	}
+	n.Engine(func(e *rt.DB) error { c.Epoch = c.Keys.Epoch(e.SeedTag()); return nil })
 	n.rl = &relayState{c: c, wake: make(chan struct{}, 1), lastErr: map[string]string{}}
 	return nil
 }
@@ -189,8 +190,14 @@ func (n *Node) relayPull(ctx context.Context) (int, error) {
 			if af.Hello.Node != n.cfg.Peer {
 				return total, fmt.Errorf("peer status is from %q", af.Hello.Node)
 			}
-			n.notePeerRemote(af.Hello)
-			n.raiseAck(af.Applied)
+			// The epoch already separates seedings; a status from another seed
+			// would also fail every segment with ErrMismatch.
+			var seed string
+			n.Engine(func(e *rt.DB) error { seed = e.SeedTag(); return nil })
+			if af.Hello.Seed == seed {
+				n.notePeerRemote(af.Hello)
+				n.raiseAck(af.Applied)
+			}
 		}
 		for _, s := range in.Segs {
 			if s.To <= last {
