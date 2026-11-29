@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.7
+
+- **Fix:** the Loss and damage document that reverses a duplicate delivery now has every date Aronium expects. Before this, its empty `DueDate` would have crashed Aronium's Documents screen on both laptops (found on a real Aronium 1.52.2).
+- **Duplicate deliveries:**
+  - Without a matching supplier reference number, a delivery is reversed automatically only if both copies were entered within 2 hours of each other.
+  - With the same date but 2-24 hours apart, it's a warning only.
+  - With a matching reference number, the limit stays at 24 hours.
+- **Undo:** delete the correction document in Management > Documents. Checked on a real Aronium: this puts the stock back, and the sync carries it to the other laptop.
+
 ## v1.1.6
 
 - **Fix (before the till joins):** dates synced to the other laptop, or merged in at go-live, kept their exact stored text. Before this, the Go SQLite driver rewrote them as `2026-11-29 00:00:00 +0000 UTC`, which Aronium may not read. Date columns are now read as raw text.

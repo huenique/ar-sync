@@ -26,7 +26,8 @@ import (
 // same two DateCreated values, ties broken by node name), so it is reversed
 // once. The reversal is a "Loss and damage" document with the same lines,
 // pointing at the duplicate by number: visible in Aronium's documents, and
-// undone by deleting it there. Nothing is deleted. Anything weaker stays the
+// undone by deleting it there (Aronium 1.52.2 reverses a deleted document's
+// stock; checked 2026-11-29). Nothing is deleted. Anything weaker stays the
 // double-entry warning.
 
 const dupDeliveryDDL = `CREATE TABLE IF NOT EXISTS _rt_dupdoc(own INTEGER NOT NULL, peer INTEGER NOT NULL, fix INTEGER, at INTEGER NOT NULL, PRIMARY KEY(own, peer));`
@@ -76,8 +77,14 @@ func (d *DB) ReverseDuplicateDeliveries(block int64) ([]string, error) {
 	var notices []string
 	for _, o := range own {
 		for _, p := range theirs {
-			if !strongMatch(o, p) || d.paired(o.id) || d.paired(p.id) {
+			level := matchLevel(o, p)
+			if level == 0 || d.paired(o.id) || d.paired(p.id) {
 				continue
+			}
+			if level == 1 {
+				notices = append(notices, fmt.Sprintf("Possible duplicate delivery: %s and %s (same supplier, items and date, entered on both laptops). Check and remove one if it was entered twice.", o.number, p.number))
+				d.exec("INSERT OR IGNORE INTO _rt_dupdoc(own,peer,fix,at) VALUES(?,?,NULL,?)", o.id, p.id, time.Now().Unix())
+				break
 			}
 			ownLater := o.created > p.created || (o.created == p.created && node > peer)
 			var fix sql.NullInt64
@@ -87,7 +94,7 @@ func (d *DB) ReverseDuplicateDeliveries(block int64) ([]string, error) {
 					return notices, err
 				}
 				fix = sql.NullInt64{Int64: id, Valid: true}
-				notices = append(notices, fmt.Sprintf("Delivery %s was entered on both laptops (also %s). This copy was reversed with Loss and damage document %s. To undo, delete that document and check the stock.", o.number, p.number, num))
+				notices = append(notices, fmt.Sprintf("Delivery %s was entered on both laptops (also %s). This copy was reversed with Loss and damage document %s. To undo, delete it in Management > Documents: Aronium puts the stock back.", o.number, p.number, num))
 			}
 			d.exec("INSERT OR IGNORE INTO _rt_dupdoc(own,peer,fix,at) VALUES(?,?,?,?)", o.id, p.id, fix, time.Now().Unix())
 			break
@@ -102,20 +109,33 @@ func (d *DB) paired(id int64) bool {
 	return n > 0
 }
 
-func strongMatch(a, b deliveryDoc) bool {
+// matchLevel: 2 strong (reverse), 1 likely (warn only), 0 no match.
+// Strong: same supplier and lines, and either the same reference number and
+// entered within 24 h, or (no reference on one side) the same date and
+// entered within 2 h. Same date within 24 h without a reference: warn.
+func matchLevel(a, b deliveryDoc) int {
 	if a.supplier != b.supplier || a.lines == "" || a.lines != b.lines {
-		return false
-	}
-	if a.ref != "" && b.ref != "" {
-		if a.ref != b.ref {
-			return false
-		}
-	} else if dayOf(a.date) != dayOf(b.date) {
-		return false
+		return 0
 	}
 	ta, ea := parseAroniumTime(a.created)
 	tb, eb := parseAroniumTime(b.created)
-	return ea == nil && eb == nil && math.Abs(ta.Sub(tb).Hours()) <= 24
+	if ea != nil || eb != nil {
+		return 0
+	}
+	gap := math.Abs(ta.Sub(tb).Hours())
+	if a.ref != "" && b.ref != "" {
+		if a.ref == b.ref && gap <= 24 {
+			return 2
+		}
+		return 0
+	}
+	if dayOf(a.date) != dayOf(b.date) || gap > 24 {
+		return 0
+	}
+	if gap <= 2 {
+		return 2
+	}
+	return 1
 }
 
 func dayOf(s string) string {
@@ -202,10 +222,13 @@ func (d *DB) reverseDelivery(o, p deliveryDoc, block int64) (int64, string, erro
 	}
 	num := fmt.Sprintf("%02d-%s-%06d", now.Year()%100, code, next)
 	stamp := now.Format("2006-01-02 15:04:05.0000000")
-	note := fmt.Sprintf("Aronium Sync: delivery %s was also entered on the other laptop (%s). This reverses the second copy. To undo, delete this document and check the stock of these items.", o.number, p.number)
-	r, err := d.exec(`INSERT INTO Document (Number, UserId, CustomerId, Date, StockDate, Total, DocumentTypeId, WarehouseId,
+	note := fmt.Sprintf("Aronium Sync: delivery %s was also entered on the other laptop (%s). This reverses the second copy. To undo, delete this document in Management > Documents: Aronium puts the stock back.", o.number, p.number)
+	// Aronium sets every date column (it crashes reading a NULL DueDate) and
+	// writes them as text in this shape.
+	day := now.Format("2006-01-02") + " 00:00:00"
+	r, err := d.exec(`INSERT INTO Document (Number, UserId, CustomerId, Date, DueDate, StockDate, Total, DocumentTypeId, WarehouseId,
 		ReferenceDocumentNumber, DateCreated, DateUpdated, InternalNote, Note)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, num, o.userID, o.supplier, now.Format("2006-01-02")+" 00:00:00", stamp, o.total,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, num, o.userID, o.supplier, day, day, stamp, o.total,
 		lossType.Int64, o.warehouseID, o.number, stamp, stamp, note, note)
 	if err != nil {
 		return fail(err)

@@ -51,6 +51,10 @@ func TestDuplicateDeliveryReversedOnce(t *testing.T) {
 			t.Fatal("a delivery document was deleted")
 		}
 	}
+	// Like Aronium's own documents: every date set (a NULL DueDate crashes its Documents screen).
+	if n := count(t, a.aro, "SELECT count(*) FROM Document WHERE DocumentTypeId=5 AND (DueDate IS NULL OR typeof(Date)<>'text' OR typeof(DateCreated)<>'text')"); n != 0 {
+		t.Fatal("correction document is missing a date")
+	}
 	// Running again changes nothing.
 	for _, l := range []*laptop{a, b} {
 		if n, _ := l.eng.ReverseDuplicateDeliveries(0); len(n) != 0 {
@@ -76,5 +80,43 @@ func TestWeakDeliveryMatchNotReversed(t *testing.T) {
 	syncBoth(t, a, b)
 	if lossDocs(t, a)+lossDocs(t, b) != 0 {
 		t.Fatal("correction written for a weak match")
+	}
+}
+
+func TestDateOnlyDeliveryMatchNeedsTwoHours(t *testing.T) {
+	a, b := newPair(t, newSeedFile(t))
+	addLossType(t, a, b)
+	a.stockDoc(t, docPurchase, "26-100-000001", 1, 12)
+	b.stockDoc(t, docPurchase, "26-100-500001", 1, 12)
+	// Entered 3 hours apart on the same day, no supplier reference: warn only.
+	mustExec(t, b.aro, "UPDATE Document SET DateCreated=datetime(DateCreated,'+3 hours') WHERE Number='26-100-500001'")
+	syncBoth(t, a, b)
+	var notes []string
+	for _, l := range []*laptop{a, b} {
+		n, err := l.eng.ReverseDuplicateDeliveries(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		notes = append(notes, n...)
+	}
+	syncBoth(t, a, b)
+	if lossDocs(t, a)+lossDocs(t, b) != 0 {
+		t.Fatal("reversed a date-only match 3 hours apart")
+	}
+	if len(notes) == 0 || !strings.Contains(notes[0], "Possible duplicate delivery") {
+		t.Fatalf("no warning: %v", notes)
+	}
+	// With the same supplier reference number, 3 hours apart is reversed.
+	a.stockDoc(t, docPurchase, "26-100-000002", 2, 5)
+	b.stockDoc(t, docPurchase, "26-100-500002", 2, 5)
+	mustExec(t, a.aro, "UPDATE Document SET ReferenceDocumentNumber='INV-77' WHERE Number='26-100-000002'")
+	mustExec(t, b.aro, "UPDATE Document SET ReferenceDocumentNumber='INV-77', DateCreated=datetime(DateCreated,'+3 hours') WHERE Number='26-100-500002'")
+	syncBoth(t, a, b)
+	for _, l := range []*laptop{a, b} {
+		l.eng.ReverseDuplicateDeliveries(0)
+	}
+	syncBoth(t, a, b)
+	if lossDocs(t, a) != 1 || lossDocs(t, b) != 1 {
+		t.Fatalf("reference match not reversed once: A %d B %d", lossDocs(t, a), lossDocs(t, b))
 	}
 }
