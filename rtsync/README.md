@@ -19,6 +19,7 @@ This replaces the one-writer copy (ar-sync v1) with two laptops that both write.
   - Edits: per-column last-writer-wins on a hybrid logical clock (`_rt_ver`).
   - Deletes: a delete beats an edit (`_rt_tomb`). A product deleted on the peer is disabled here, not removed, because the till's screen caches its product list.
   - Stock: travels as deltas, so concurrent sales add up.
+  - The same stock entry on both laptops (a delivery, a count or a manual edit, not a sale) is applied twice. When both laptops record the same product and signed quantity within `dupWindowSec` (default 600 s), each shows a toast, "Possible double entry: ...". Nothing is undone (`rt/dupstock.go`).
   - Local to each laptop: Z reports, starting cash, counters, `Document.IsClockedOut` and `Payment.ZReportId`.
 - **Apply.** One short `BEGIN IMMEDIATE` transaction per batch, with a 5 s busy timeout. It is idempotent by origin and seq.
 
