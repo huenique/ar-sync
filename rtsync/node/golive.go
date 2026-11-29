@@ -428,7 +428,7 @@ func (g *GoLive) officeStep() (bool, error) {
 		return false, nil
 	}
 	if g.Running() {
-		g.notify("golive-close", "The till has joined real-time sync. Close Aronium on this laptop for a minute to finish; it opens again normally.", 30*time.Minute)
+		g.notify("golive-close", "Real-time sync with the till finishes by itself the next time Aronium is closed or this laptop restarts. Until then this laptop works as usual.", 30*time.Minute)
 		g.status(GoStatus{Step: "waiting for Aronium to be closed on this laptop"})
 		return false, nil
 	}

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.4
+
+- The office laptop never asks anyone to do anything.
+  - The real-time task starts right at logon, so the office laptop can finish joining before Aronium opens.
+  - Otherwise it joins the next time Aronium is closed or the laptop restarts. Until then it works as usual, and nothing it does is lost: it is carried over when it joins.
+  - Its only notice is informational.
+
 ## v1.1.3
 
 - **The office laptop can be used while it waits for the till.**

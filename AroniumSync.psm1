@@ -1959,7 +1959,7 @@ function Get-RtTaskXml {
       <StartBoundary>$startStr</StartBoundary>
       <Enabled>true</Enabled>
     </TimeTrigger>
-    <LogonTrigger><Enabled>true</Enabled><UserId>$(& $esc $UserId)</UserId><Delay>PT1M</Delay></LogonTrigger>
+    <LogonTrigger><Enabled>true</Enabled><UserId>$(& $esc $UserId)</UserId></LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
