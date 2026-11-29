@@ -1999,6 +1999,24 @@ function Register-RtTask {
     return $true
 }
 
+function Confirm-RtTask {
+    # Called by publish.ps1 and check.ps1 (new code on every run): registers the real-time task
+    # when this install carries arsync-rt but the task is missing (an update from an older
+    # version re-registers tasks with the older code). Never throws.
+    param([Parameter(Mandatory)][hashtable]$Config)
+    try {
+        $appDir = Split-Path -Parent $Config.configPath
+        if (-not (Test-Path -LiteralPath (Join-Path $appDir 'rt\arsync-rt.exe'))) { return 'no-sidecar' }
+        if (Get-ScheduledTask -TaskName $script:RtTaskName -ErrorAction SilentlyContinue) { return 'present' }
+        [void](Register-RtTask -Config $Config)
+        Write-SyncLog -Config $Config -Message 'Real-time sync: registered and started the AroniumSync RT task.'
+        return 'registered'
+    } catch {
+        Write-SyncLog -Config $Config -Level WARN -Message ('Real-time task not registered: ' + $_.Exception.Message)
+        return 'failed'
+    }
+}
+
 function Get-RtBinary {
     # The sidecar runs from a copy named after its hash, so an update can replace
     # rt\arsync-rt.exe while the old one is still running.

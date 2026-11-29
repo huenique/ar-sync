@@ -50,6 +50,9 @@ func TestGoLiveUnattended(t *testing.T) {
 	if done, err := ga.Step(); !done || err != nil {
 		t.Fatalf("till: %v %v", done, err)
 	}
+	if v := scalar(t, adb, "SELECT IFNULL((SELECT v FROM _rt_meta WHERE k='restart_pending'),'')"); v == "" {
+		t.Fatal("the office's new product did not leave a pending till restart")
+	}
 	sale(t, adb, "26-200-000002", 1, 1) // rung after the copy went out
 	if done, _ := gb.Step(); done {
 		t.Fatal("office joined while Aronium was open there")

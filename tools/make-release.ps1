@@ -28,8 +28,7 @@ try {
 
     # Tracked, top-level runtime files only (no tests, tools or fixtures).
     $files = @(git ls-files | Where-Object { $_ -notmatch '/' -and ($_ -match '\.(ps1|psm1|md)$' -or $_ -in @('VERSION', 'config.example.json')) })
-    $exe = Join-Path (Join-Path $root 'rt') 'arsync-rt.exe'
-    $exe = Join-Path $root 'rtrsync-rt.exe'
+    $exe = Join-Path $root 'rt\arsync-rt.exe'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $exe) | Out-Null
     Push-Location (Join-Path $root 'rtsync')
     try {

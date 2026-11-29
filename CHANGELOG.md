@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.1.0
+
+- **Real-time two-way sync** (`rtrsync-rt.exe`, the "AroniumSync RT" task). Both laptops can sell and edit, and each change reaches the other in seconds to a minute, through OneDrive.
+- **Joining happens by itself, without closing the till:**
+  - The office laptop's changes since its last restore are packed into `OneDriveroniumt-golive`.
+  - When the till next runs the sync, it backs up `pos.db`, adds those changes in one short write, and publishes a copy.
+  - The office laptop takes that copy the next time Aronium is closed on it.
+  - Office receipts that reused a till number get numbers in the office block (500001 and up). The old number goes in the receipt's internal note.
+- **Products and prices from the office laptop** reach the till's selling screen after an Aronium restart. A prompt asks for the restart when no customer is waiting. The till never restarts during the day.
+- **One-way sync stays as a fallback.**
+  - The selling laptop keeps publishing.
+  - The viewing laptop never restores over `pos.db` once real-time sync is set up.
+  - To go back: run `arsync-rt kill -both`, then remove `rt.json` on both laptops.
+
 ## v1.0.4
 
 - **Fix (could lose sales):** a viewing laptop with no restore stamp is now always paused.

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -161,7 +162,7 @@ func (g *GoLive) status(s GoStatus) {
 	writeJSON(filepath.Join(GoLiveDir(g.Cfg), "status-"+g.Cfg.Node+".json"), s)
 }
 
-func (g *GoLive) notify(kind, text string, every time.Duration) {
+func (g *GoLive) notify(kind, text string, every time.Duration, buttons ...string) {
 	if g.lastToast == nil {
 		g.lastToast = map[string]time.Time{}
 	}
@@ -173,6 +174,9 @@ func (g *GoLive) notify(kind, text string, every time.Duration) {
 		return
 	}
 	args := append(append([]string{}, g.Cfg.NotifyCmd[1:]...), "-Kind", kind, "-Text", text)
+	if len(buttons) > 0 {
+		args = append(args, "-Buttons", strings.Join(buttons, ","))
+	}
 	exec.Command(g.Cfg.NotifyCmd[0], args...).Start()
 }
 
@@ -247,6 +251,23 @@ func (g *GoLive) tillStep() (bool, error) {
 			os.WriteFile(failed, []byte(msg), 0o644) // don't redo (and back up again) for the same package
 		}
 		return false, err
+	}
+	// The office's product and price changes reach the selling screen only after
+	// an Aronium restart: leave the usual pending restart for the sidecar.
+	hit := false
+	for _, m := range []map[string]int{rep.Inserts, rep.Updates} {
+		for t := range m {
+			if catalogTables[t] {
+				hit = true
+			}
+		}
+	}
+	if hit {
+		if e, err := rt.Open(g.Cfg.DBPath); err == nil {
+			e.SetMeta("restart_pending", strconv.FormatInt(g.now().UnixMilli(), 10))
+			e.Close()
+		}
+		g.notify("prices", msgPrices, 0, "restart-aronium", "restart-later")
 	}
 	return g.publishTill(rep)
 }
