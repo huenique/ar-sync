@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.9
+
+- **Fix:** if the till's merge keeps failing, it now keeps one backup of `pos.db` per office package instead of one per attempt. After three failures in a row it retries every 10 minutes. Before this, a lasting error meant a new 16 MB backup every 30 seconds. Found by running the till's real update path end to end from v1.0.4.
+
 ## v1.1.8
 
 - **No more flashing windows.**

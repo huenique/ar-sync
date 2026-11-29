@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http/httptest"
 	"os"
@@ -144,5 +145,46 @@ func TestGoLiveUnattended(t *testing.T) {
 	// Nail: 1000 -2 (till) -4 (office, after packing) -1 (till, after the copy)
 	if !strings.Contains(sa, "Nail=993") {
 		t.Fatalf("stock: %s", sa)
+	}
+}
+
+func TestGoLiveErrorsKeepOneBackupAndBackOff(t *testing.T) {
+	seed := seedFile(t)
+	share := t.TempDir()
+	p := filepath.Join(t.TempDir(), "A.db")
+	raw, _ := os.ReadFile(seed)
+	os.WriteFile(p, raw, 0o644)
+	// An office package that cannot be merged: its sale points at a document type the till lacks.
+	off := filepath.Join(t.TempDir(), "B.db")
+	os.WriteFile(off, raw, 0o644)
+	odb := open(t, off)
+	execSQL(t, odb, "INSERT INTO DocumentType(Id,Name,Code,DocumentCategoryId,WarehouseId,StockDirection) VALUES(9,'X','900',2,1,0)")
+	execSQL(t, odb, "INSERT INTO Document (Number,UserId,CustomerId,Date,StockDate,Total,DocumentTypeId,WarehouseId) VALUES ('X1',1,1,'2026-11-29','2026-11-29',1,9,1)")
+	odb.Close()
+	stamp := filepath.Join(t.TempDir(), "stamp.json")
+	os.WriteFile(stamp, []byte(`{"fingerprint":"Document=0/0/;Product=2/2/;Customer=1/1/","restored_at":"`+time.Now().Add(-time.Hour).Format(time.RFC3339)+`"}`), 0o644)
+	if _, err := Pack(Config{Node: "B", DBPath: off, ShareDir: share}, seed, stamp, "t"); err != nil {
+		t.Fatal(err)
+	}
+	clk := time.Now()
+	bk := t.TempDir()
+	g := &GoLive{Cfg: Config{Node: "A", Peer: "B", DBPath: p, ShareDir: share, Role: "till"}, Log: log.New(io.Discard, "", 0),
+		WorkDir: filepath.Join(t.TempDir(), "w"), BackupDir: bk, Running: func() bool { return true }, Now: func() time.Time { return clk }}
+	errs := 0
+	for i := 0; i < 6; i++ {
+		if _, err := g.Step(); err != nil {
+			errs++
+		}
+		clk = clk.Add(30 * time.Second)
+	}
+	files, _ := os.ReadDir(bk)
+	if len(files) != 1 {
+		t.Fatalf("%d backups after repeated errors, want 1", len(files))
+	}
+	if errs != 3 {
+		t.Fatalf("%d attempts in 3 minutes after errors, want 3 then a 10-minute pause", errs)
+	}
+	if Seeded(p) {
+		t.Fatal("till changed by a failed merge")
 	}
 }

@@ -149,6 +149,8 @@ type GoLive struct {
 	lastToast    map[string]time.Time
 	lastClose    time.Time
 	closedByUs   bool
+	fails        int
+	nextTry      time.Time
 }
 
 func (g *GoLive) now() time.Time {
@@ -190,10 +192,38 @@ func (g *GoLive) notify(kind, text string, every time.Duration, buttons ...strin
 func (g *GoLive) Step() (done bool, err error) {
 	os.MkdirAll(GoLiveDir(g.Cfg), 0o755)
 	os.MkdirAll(g.WorkDir, 0o755)
-	if g.Cfg.Role == "office" {
-		return g.officeStep()
+	// After repeated errors, try every 10 minutes instead of every call.
+	if g.now().Before(g.nextTry) {
+		return false, nil
 	}
-	return g.tillStep()
+	if g.Cfg.Role == "office" {
+		done, err = g.officeStep()
+	} else {
+		done, err = g.tillStep()
+	}
+	if err != nil {
+		g.fails++
+		if g.fails >= 3 {
+			g.nextTry = g.now().Add(10 * time.Minute)
+		}
+	} else if done {
+		g.fails = 0
+	}
+	return done, err
+}
+
+// backupOnce takes the before-go-live backup once per package: retries after
+// an error reuse it instead of filling the disk with copies.
+func (g *GoLive) backupOnce(key string) error {
+	marker := filepath.Join(g.WorkDir, "backup-"+key)
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	}
+	p, err := g.backup("before-realtime")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(marker, []byte(p), 0o644)
 }
 
 // backup takes a consistent copy of pos.db (a short read; Aronium may stay open).
@@ -235,7 +265,7 @@ func (g *GoLive) tillStep() (bool, error) {
 		}
 		local[f] = dst
 	}
-	if _, err := g.backup("before-realtime"); err != nil {
+	if err := g.backupOnce("till-" + om.Created.UTC().Format("20060102T150405")); err != nil {
 		g.status(GoStatus{Step: "backup", Error: err.Error()})
 		return false, err
 	}
@@ -522,7 +552,7 @@ func (g *GoLive) officeStep() (bool, error) {
 		os.Remove(work)
 		return false, nil // opened meanwhile: next time
 	}
-	if _, err := g.backup("before-realtime"); err != nil {
+	if err := g.backupOnce("office-" + tm.Created.UTC().Format("20060102T150405")); err != nil {
 		return false, err
 	}
 	if err := copyFile(work, g.Cfg.DBPath); err != nil {
