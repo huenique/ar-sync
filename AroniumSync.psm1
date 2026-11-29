@@ -1203,9 +1203,19 @@ function Invoke-ProtocolAction {
 
 function Get-PowerShellExe { return (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') }
 
+function Get-ScriptCommand {
+    # How a task or link runs one of our scripts. With rt\arsync-run.exe in the install (v1.1.8+)
+    # it starts PowerShell with no window at all; powershell.exe -WindowStyle Hidden still flashes
+    # a console or Windows Terminal for a moment.
+    param([Parameter(Mandatory)][string]$ScriptPath)
+    $launcher = Join-Path (Split-Path -Parent $ScriptPath) 'rt\arsync-run.exe'
+    if (Test-Path -LiteralPath $launcher) { return @{ Exe = $launcher; Args = ('"{0}"' -f $ScriptPath) } }
+    return @{ Exe = (Get-PowerShellExe); Args = ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $ScriptPath) }
+}
 function Get-ProtocolCommand {
     param([Parameter(Mandatory)][string]$HandlerScript)
-    return ('"{0}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}" "%1"' -f (Get-PowerShellExe), $HandlerScript)
+    $run = Get-ScriptCommand -ScriptPath $HandlerScript
+    return ('"{0}" {1} "%1"' -f $run.Exe, $run.Args)
 }
 
 function Register-SyncProtocol {
@@ -1256,7 +1266,8 @@ function Get-SyncTaskXml {
     <EventTrigger><Enabled>true</Enabled><Subscription>$(& $esc $query)</Subscription></EventTrigger>
 "@
     }
-    $cmdArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $ScriptPath
+    $run = Get-ScriptCommand -ScriptPath $ScriptPath
+    $cmdArgs = $run.Args
     return @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -1282,7 +1293,7 @@ $triggers
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>$(& $esc (Get-PowerShellExe))</Command>
+      <Command>$(& $esc $run.Exe)</Command>
       <Arguments>$(& $esc $cmdArgs)</Arguments>
     </Exec>
   </Actions>
@@ -1298,6 +1309,11 @@ function Register-SyncTasks {
     $user = '{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME
     $other = if ($Role -eq 'seller') { 'reader' } else { 'seller' }
     Unregister-ScheduledTask -TaskName $script:TaskNames[$other] -Confirm:$false -ErrorAction SilentlyContinue
+    if ($Role -eq 'reader' -and (Test-RtActive -Config $Config)) {
+        # Real-time sync owns pos.db here: the 5-minute restore check has nothing to do.
+        Unregister-ScheduledTask -TaskName $script:TaskNames['reader'] -Confirm:$false -ErrorAction SilentlyContinue
+        return
+    }
     $xml = Get-SyncTaskXml -Role $Role -ScriptPath $script -UserId $user
     try {
         Register-ScheduledTask -TaskName $script:TaskNames[$Role] -Xml $xml -Force -ErrorAction Stop | Out-Null
@@ -1542,7 +1558,7 @@ function Get-SyncDefinitionHash {
     $user = '{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME
     $fixed = [datetime]'2000-01-01'
     $script = if ($Config.role -eq 'seller') { Join-Path $AppDir 'publish.ps1' } else { Join-Path $AppDir 'check.ps1' }
-    $s = (Get-SyncTaskXml -Role $Config.role -ScriptPath $script -UserId $user -Start $fixed) + "`n" +
+    $s = (Get-SyncTaskXml -Role $Config.role -ScriptPath $script -UserId $user -Start $fixed) + "`n" + "rt=$(Test-RtActive -Config $Config)`n" +
     (Get-ProtocolCommand -HandlerScript (Join-Path $AppDir 'protocol-handler.ps1')) + "`n" +
     (Get-UpdateTaskXml -ScriptPath (Join-Path $AppDir 'update.ps1') -UserId $user -Start $fixed) + "`n" +
     (Get-RtTaskXml -ScriptPath (Join-Path $AppDir 'rt-run.ps1') -UserId $user -Start $fixed)
@@ -1804,7 +1820,8 @@ function Get-UpdateTaskXml {
     param([Parameter(Mandatory)][string]$ScriptPath, [Parameter(Mandatory)][string]$UserId, [datetime]$Start = (Get-Date).Date)
     $esc = { param($s) [System.Security.SecurityElement]::Escape([string]$s) }
     $startStr = $Start.Date.AddHours(3).ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-    $cmdArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $ScriptPath
+    $run = Get-ScriptCommand -ScriptPath $ScriptPath
+    $cmdArgs = $run.Args
     return @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -1835,7 +1852,7 @@ function Get-UpdateTaskXml {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>$(& $esc (Get-PowerShellExe))</Command>
+      <Command>$(& $esc $run.Exe)</Command>
       <Arguments>$(& $esc $cmdArgs)</Arguments>
     </Exec>
   </Actions>
@@ -1944,7 +1961,7 @@ function Initialize-RtConfig {
         key          = $key
         shareDir     = $Config.oneDriveFolder
         aroniumImage = ([string]$Config.aroniumProcessName + '.exe')
-        notifyCmd    = @((Get-PowerShellExe), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $appDir 'rt-notify.ps1'))
+        notifyCmd    = $(if (Test-Path -LiteralPath (Join-Path $appDir 'rt\arsync-run.exe')) { @((Join-Path $appDir 'rt\arsync-run.exe'), (Join-Path $appDir 'rt-notify.ps1')) } else { @((Get-PowerShellExe), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $appDir 'rt-notify.ps1')) })
         laterFile    = (Join-Path $Config.stateDir 'rt-later.flag')
         openHour     = [int](([string]$Config.shopHours.open).Split(':')[0])
         closeHour    = [int](([string]$Config.shopHours.close).Split(':')[0])
@@ -1963,7 +1980,8 @@ function Get-RtTaskXml {
     param([Parameter(Mandatory)][string]$ScriptPath, [Parameter(Mandatory)][string]$UserId, [datetime]$Start = (Get-Date).Date)
     $esc = { param($s) [System.Security.SecurityElement]::Escape([string]$s) }
     $startStr = $Start.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-    $cmdArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $ScriptPath
+    $run = Get-ScriptCommand -ScriptPath $ScriptPath
+    $cmdArgs = $run.Args
     return @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -1995,7 +2013,7 @@ function Get-RtTaskXml {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>$(& $esc (Get-PowerShellExe))</Command>
+      <Command>$(& $esc $run.Exe)</Command>
       <Arguments>$(& $esc $cmdArgs)</Arguments>
     </Exec>
   </Actions>

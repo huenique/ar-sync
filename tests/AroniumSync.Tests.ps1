@@ -1309,12 +1309,38 @@ Describe 'Real-time sync hooks (<Kind> DB)' -ForEach $Cases {
         (Read-JsonFile (Initialize-RtConfig -Config $A)).key | Should -Be $kb
     }
 
+    It 'runs every task and the toast link through the no-window launcher once it is installed' {
+        $app = Join-Path $TestDrive ('inst-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force (Join-Path $app 'rt') | Out-Null
+        $script = Join-Path $app 'check.ps1'
+        (Get-ScriptCommand -ScriptPath $script).Exe | Should -Be (Get-PowerShellExe)
+        Set-Content -LiteralPath (Join-Path $app 'rt\arsync-run.exe') -Value 'x'
+        foreach ($xml in @((Get-SyncTaskXml -Role reader -ScriptPath $script -UserId 'PC\u'),
+                (Get-UpdateTaskXml -ScriptPath (Join-Path $app 'update.ps1') -UserId 'PC\u'),
+                (Get-RtTaskXml -ScriptPath (Join-Path $app 'rt-run.ps1') -UserId 'PC\u'))) {
+            $x = [xml]$xml
+            $x.Task.Actions.Exec.Command | Should -Be (Join-Path $app 'rt\arsync-run.exe')
+            $x.Task.Actions.Exec.Arguments | Should -Not -Match 'powershell|WindowStyle'
+        }
+        Get-ProtocolCommand -HandlerScript (Join-Path $app 'protocol-handler.ps1') | Should -BeLike ('"' + (Join-Path $app 'rt\arsync-run.exe') + '" "*protocol-handler.ps1" "%1"')
+    }
+
+    It 'drops the 5-minute restore check on the viewing laptop once real-time sync is set up' {
+        $B = $L.B
+        Mock Register-ScheduledTask -ModuleName AroniumSync { }
+        Mock Unregister-ScheduledTask -ModuleName AroniumSync { }
+        Set-Content -LiteralPath (Get-RtConfigPath -Config $B) -Value '{}'
+        Register-SyncTasks -Config $B -Role reader
+        Should -Invoke Register-ScheduledTask -ModuleName AroniumSync -Times 0 -Exactly
+        Should -Invoke Unregister-ScheduledTask -ModuleName AroniumSync -ParameterFilter { $TaskName -eq 'AroniumSync Check' }
+    }
+
     It 'the real-time task runs hidden, at logon and every 15 minutes, with no time limit' {
         $x = [xml](Get-RtTaskXml -ScriptPath 'C:\x\rt-run.ps1' -UserId 'PC\u')
         $x.Task.Settings.ExecutionTimeLimit | Should -Be 'PT0S'
         $x.Task.Settings.MultipleInstancesPolicy | Should -Be 'IgnoreNew'
         $x.Task.Triggers.TimeTrigger.Repetition.Interval | Should -Be 'PT15M'
-        $x.Task.Actions.Exec.Arguments | Should -Match 'WindowStyle Hidden'
+        $x.Task.Actions.Exec.Arguments | Should -Match 'rt-run.ps1'
     }
 
     It 'closes Aronium only when idle with an empty receipt, and never forces it' {

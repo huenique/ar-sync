@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.8
+
+- **No more flashing windows.**
+  - Every scheduled task and the toast buttons now start their script through `rt\arsync-run.exe`, a small launcher built in this repo. It starts PowerShell with no window at all.
+  - Before this, `powershell.exe -WindowStyle Hidden` still opened a console or Windows Terminal for a moment, and the 5-minute check made that flash every 5 minutes on the viewing laptop.
+  - The real-time sidecar is now a windowless program too, and so are the PowerShell hooks it calls.
+- **The viewing laptop's 5-minute restore check is removed** once real-time sync is set up. It had nothing left to do there.
+
 ## v1.1.7
 
 - **Fix:** the Loss and damage document that reverses a duplicate delivery now has every date Aronium expects. Before this, its empty `DueDate` would have crashed Aronium's Documents screen on both laptops (found on a real Aronium 1.52.2).
@@ -56,7 +64,7 @@
 
 ## v1.1.0
 
-- **Real-time two-way sync** (`rtrsync-rt.exe`, the "AroniumSync RT" task). Both laptops can sell and edit, and each change reaches the other in seconds to a minute, through OneDrive.
+- **Real-time two-way sync** (`rt\arsync-rt.exe`, the "AroniumSync RT" task). Both laptops can sell and edit, and each change reaches the other in seconds to a minute, through OneDrive.
 - **Joining happens by itself, without closing the till:**
   - The office laptop's changes since its last restore are packed into `OneDriveronium
 t-golive`.

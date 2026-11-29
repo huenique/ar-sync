@@ -108,7 +108,7 @@ func (n *Node) notifyArgs(kind, text string, buttons []string) *exec.Cmd {
 	if len(buttons) > 0 {
 		args = append(args, "-Buttons", strings.Join(buttons, ","))
 	}
-	return exec.Command(n.cfg.NotifyCmd[0], args...)
+	return NoWindow(exec.Command(n.cfg.NotifyCmd[0], args...))
 }
 
 func (n *Node) runNotify(kind, text string, buttons ...string) {

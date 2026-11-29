@@ -33,10 +33,13 @@ try {
     Push-Location (Join-Path $root 'rtsync')
     try {
         $env:GOOS = 'windows'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
-        go build -trimpath -ldflags '-s -w' -o $exe ./cmd/arsync-rt
+        # Both are Windows GUI programs: no console window ever opens on the shop laptops.
+        go build -trimpath -ldflags '-s -w -H=windowsgui' -o $exe ./cmd/arsync-rt
         if ($LASTEXITCODE -ne 0) { throw 'go build of arsync-rt failed' }
+        go build -trimpath -ldflags '-s -w -H=windowsgui' -o (Join-Path (Split-Path -Parent $exe) 'arsync-run.exe') ./cmd/arsync-run
+        if ($LASTEXITCODE -ne 0) { throw 'go build of arsync-run failed' }
     } finally { Pop-Location }
-    $files += 'rt/arsync-rt.exe'
+    $files += 'rt/arsync-rt.exe', 'rt/arsync-run.exe'
     Assert-ReleaseFiles -Paths $files
 
     $out = Join-Path $root 'dist'

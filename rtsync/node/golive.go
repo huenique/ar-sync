@@ -183,7 +183,7 @@ func (g *GoLive) notify(kind, text string, every time.Duration, buttons ...strin
 	if len(buttons) > 0 {
 		args = append(args, "-Buttons", strings.Join(buttons, ","))
 	}
-	exec.Command(g.Cfg.NotifyCmd[0], args...).Start()
+	NoWindow(exec.Command(g.Cfg.NotifyCmd[0], args...)).Start()
 }
 
 // Step does the next piece of work for this laptop's role.
@@ -581,7 +581,7 @@ func RunNotify(cfg Config, kind string) error {
 		return errors.New("no notify command")
 	}
 	args := append(append([]string{}, cfg.NotifyCmd[1:]...), "-Kind", kind, "-Text", "")
-	cmd := exec.Command(cfg.NotifyCmd[0], args...)
+	cmd := NoWindow(exec.Command(cfg.NotifyCmd[0], args...))
 	done := make(chan error, 1)
 	if err := cmd.Start(); err != nil {
 		return err
