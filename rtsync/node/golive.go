@@ -1,0 +1,461 @@
+package node
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/huenique/ar-sync/rtsync/rt"
+)
+
+// Going live without anyone at either laptop. Files travel in
+// <ShareDir>\rt-golive:
+//
+//	office.db, base.db, stamp.json, office.json   made on the office laptop (Pack)
+//	till.db, till.json                            made by the till (TillStep)
+//	status-<node>.json                            each laptop's progress, for the owner's report
+//
+// office.db and base.db hold shop data; they are deleted once the office has
+// joined.
+
+// GoLiveDir is where the go-live files are exchanged.
+func GoLiveDir(cfg Config) string { return filepath.Join(cfg.ShareDir, "rt-golive") }
+
+// PerPCTables stay with each laptop (ar-sync's list).
+var PerPCTables = []string{"ApplicationProperty", "PosPrinterSelection", "PosPrinterSelectionSettings",
+	"PosPrinterSettings", "PrintStation", "PrintStationPosPrinterSelection", "SecurityKey"}
+
+// OfficeBlock: the office laptop's receipts are numbered from here (+1).
+const OfficeBlock = 500000
+
+type officeManifest struct {
+	Created  time.Time         `json:"created"`
+	Sha      map[string]string `json:"sha"`
+	Digest   string            `json:"digest"` // of office.db: the office must still match it when it joins
+	Node     string            `json:"node"`
+	BaseNote string            `json:"baseNote"`
+}
+
+type tillManifest struct {
+	Created    time.Time           `json:"created"`
+	Sha        string              `json:"sha"`
+	SeedTag    string              `json:"seedTag"`
+	Renumbered []string            `json:"renumbered"`
+	Report     *rt.ReconcileReport `json:"report"`
+}
+
+// GoStatus is one laptop's go-live progress.
+type GoStatus struct {
+	Node  string    `json:"node"`
+	Step  string    `json:"step"`
+	Done  bool      `json:"done"`
+	Error string    `json:"error,omitempty"`
+	At    time.Time `json:"at"`
+	// Owner: things to tell the shop owner (no customer data).
+	Owner []string `json:"owner,omitempty"`
+}
+
+func fileSha(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".part"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	os.Remove(dst)
+	return os.Rename(tmp, dst)
+}
+
+func readJSON(p string, v any) error {
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+		raw = raw[3:]
+	}
+	return json.Unmarshal(raw, v)
+}
+
+func writeJSON(p string, v any) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(p, raw)
+}
+
+// Seeded reports whether pos.db already has the sync tables.
+func Seeded(dbPath string) bool {
+	e, err := rt.Open(dbPath)
+	if err != nil {
+		return false
+	}
+	defer e.Close()
+	_, err = e.Node()
+	return err == nil
+}
+
+// GoLive drives one laptop's part of the go-live, one step per call. It
+// returns done=true once this laptop's pos.db is live (seeded and, on the
+// till, its copy published). It never stops Aronium; on the till nothing
+// blocks a sale for more than a short write.
+type GoLive struct {
+	Cfg       Config
+	Log       *log.Logger
+	WorkDir   string // local scratch, e.g. %LOCALAPPDATA%\AroniumSync\state\golive
+	BackupDir string
+	Now       func() time.Time
+	Running   func() bool // Aronium open on this laptop
+	lastToast map[string]time.Time
+}
+
+func (g *GoLive) now() time.Time {
+	if g.Now != nil {
+		return g.Now()
+	}
+	return time.Now()
+}
+
+func (g *GoLive) status(s GoStatus) {
+	s.Node, s.At = g.Cfg.Node, g.now()
+	if s.Error != "" {
+		g.Log.Printf("go-live %s: %s", s.Step, s.Error)
+	} else {
+		g.Log.Printf("go-live: %s", s.Step)
+	}
+	writeJSON(filepath.Join(GoLiveDir(g.Cfg), "status-"+g.Cfg.Node+".json"), s)
+}
+
+func (g *GoLive) notify(kind, text string, every time.Duration) {
+	if g.lastToast == nil {
+		g.lastToast = map[string]time.Time{}
+	}
+	if t, ok := g.lastToast[kind]; ok && g.now().Sub(t) < every {
+		return
+	}
+	g.lastToast[kind] = g.now()
+	if len(g.Cfg.NotifyCmd) == 0 {
+		return
+	}
+	args := append(append([]string{}, g.Cfg.NotifyCmd[1:]...), "-Kind", kind, "-Text", text)
+	exec.Command(g.Cfg.NotifyCmd[0], args...).Start()
+}
+
+// Step does the next piece of work for this laptop's role.
+func (g *GoLive) Step() (done bool, err error) {
+	os.MkdirAll(GoLiveDir(g.Cfg), 0o755)
+	os.MkdirAll(g.WorkDir, 0o755)
+	if g.Cfg.Role == "office" {
+		return g.officeStep()
+	}
+	return g.tillStep()
+}
+
+// backup takes a consistent copy of pos.db (a short read; Aronium may stay open).
+func (g *GoLive) backup(tag string) (string, error) {
+	os.MkdirAll(g.BackupDir, 0o755)
+	dst := filepath.Join(g.BackupDir, fmt.Sprintf("pos-%s-%s.bak", tag, g.now().Format("20060102-150405")))
+	return dst, rt.BackupTo(g.Cfg.DBPath, dst)
+}
+
+func (g *GoLive) tillStep() (bool, error) {
+	dir := GoLiveDir(g.Cfg)
+	if Seeded(g.Cfg.DBPath) {
+		var tm tillManifest
+		if readJSON(filepath.Join(dir, "till.json"), &tm) == nil {
+			return true, nil
+		}
+		return g.publishTill(nil) // seeded but the copy never went out (stopped midway)
+	}
+	var om officeManifest
+	if err := readJSON(filepath.Join(dir, "office.json"), &om); err != nil {
+		g.status(GoStatus{Step: "waiting for the office laptop's changes"})
+		return false, nil
+	}
+	failed := filepath.Join(g.WorkDir, "failed-"+om.Created.UTC().Format("20060102T150405"))
+	if _, err := os.Stat(failed); err == nil {
+		return false, nil // this package already failed its checks; status says why
+	}
+	local := map[string]string{}
+	for _, f := range []string{"office.db", "base.db", "stamp.json"} {
+		src := filepath.Join(dir, f)
+		sha, err := fileSha(src)
+		if err != nil || sha != om.Sha[f] {
+			g.status(GoStatus{Step: "waiting for OneDrive to bring " + f})
+			return false, nil
+		}
+		dst := filepath.Join(g.WorkDir, f)
+		if err := copyFile(src, dst); err != nil {
+			return false, err
+		}
+		local[f] = dst
+	}
+	if _, err := g.backup("before-realtime"); err != nil {
+		g.status(GoStatus{Step: "backup", Error: err.Error()})
+		return false, err
+	}
+	in := rt.ReconcileInput{Base: local["base.db"], Mine: local["office.db"], Theirs: g.Cfg.DBPath,
+		Node: "office", RenumberFrom: OfficeBlock + 1, Accept: true}
+	if err := stampInto(local["stamp.json"], &in); err != nil {
+		g.status(GoStatus{Step: "reading the office's restore stamp", Error: err.Error()})
+		return false, err
+	}
+	rep, err := rt.TillGoLive(in, g.Cfg.Node)
+	if err != nil || !rep.Written {
+		msg := "checks failed; till keeps selling as before"
+		if err != nil {
+			msg = err.Error()
+		}
+		g.status(GoStatus{Step: "merging the office's changes", Error: msg, Owner: failNotes(rep)})
+		if err == nil {
+			err = errors.New(msg)
+			os.WriteFile(failed, []byte(msg), 0o644) // don't redo (and back up again) for the same package
+		}
+		return false, err
+	}
+	return g.publishTill(rep)
+}
+
+func failNotes(rep *rt.ReconcileReport) []string {
+	if rep == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range rep.Checks {
+		if strings.HasPrefix(c, "FAIL") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// publishTill puts the triggers on (catching up anything sold meanwhile),
+// copies the database for the office and publishes it.
+func (g *GoLive) publishTill(rep *rt.ReconcileReport) (bool, error) {
+	e, err := rt.Open(g.Cfg.DBPath)
+	if err != nil {
+		return false, err
+	}
+	if _, err := e.InstallTriggers(); err != nil {
+		e.Close()
+		return false, err
+	}
+	tmp := filepath.Join(g.WorkDir, "till.db")
+	err = e.CopyForPeer(tmp)
+	if !g.Running() {
+		e.RemoveTriggers() // Aronium is closed: the lifecycle puts them on when it opens
+	}
+	tag := e.SeedTag()
+	e.Close()
+	if err != nil {
+		return false, err
+	}
+	sha, err := fileSha(tmp)
+	if err != nil {
+		return false, err
+	}
+	dir := GoLiveDir(g.Cfg)
+	if err := copyFile(tmp, filepath.Join(dir, "till.db")); err != nil {
+		return false, err
+	}
+	tm := tillManifest{Created: g.now(), Sha: sha, SeedTag: tag, Report: rep}
+	if rep != nil {
+		tm.Renumbered = rep.Renumbered
+	} else {
+		var old tillManifest
+		readJSON(filepath.Join(g.WorkDir, "till-report.json"), &old)
+		tm.Renumbered, tm.Report = old.Renumbered, old.Report
+	}
+	writeJSON(filepath.Join(g.WorkDir, "till-report.json"), tm)
+	if err := writeJSON(filepath.Join(dir, "till.json"), tm); err != nil {
+		return false, err
+	}
+	os.Remove(tmp)
+	for _, f := range []string{"office.db", "base.db"} {
+		os.Remove(filepath.Join(g.WorkDir, f))
+	}
+	g.status(GoStatus{Step: "till is live; copy published for the office", Done: true, Owner: ownerNotes(tm)})
+	return true, nil
+}
+
+func ownerNotes(tm tillManifest) []string {
+	var out []string
+	for _, r := range tm.Renumbered {
+		out = append(out, "office receipt renumbered "+r+" (the old number is in the receipt's internal note)")
+	}
+	if tm.Report != nil {
+		out = append(out, tm.Report.Items...)
+		out = append(out, tm.Report.StockByHand...)
+	}
+	return out
+}
+
+func stampInto(path string, in *rt.ReconcileInput) error {
+	var s struct {
+		Fingerprint string `json:"fingerprint"`
+		RestoredAt  string `json:"restored_at"`
+	}
+	if err := readJSON(path, &s); err != nil {
+		return err
+	}
+	in.Lines = rt.ParseFingerprintLines(s.Fingerprint)
+	if s.RestoredAt != "" {
+		at, err := time.Parse(time.RFC3339, s.RestoredAt)
+		if err != nil {
+			return err
+		}
+		in.RestoredAt = at
+	}
+	return nil
+}
+
+// Pack, on the office laptop: freeze its data for the till. base is its state
+// at the last restore (or an older copy of the till's data), stamp ar-sync's
+// restore-stamp.json.
+func Pack(cfg Config, base, stamp, note string) (*officeManifest, error) {
+	dir := GoLiveDir(cfg)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	office := filepath.Join(dir, "office.db")
+	if err := rt.BackupTo(cfg.DBPath, office+".part"); err != nil {
+		return nil, err
+	}
+	os.Remove(office)
+	if err := os.Rename(office+".part", office); err != nil {
+		return nil, err
+	}
+	if err := copyFile(base, filepath.Join(dir, "base.db")); err != nil {
+		return nil, err
+	}
+	if err := copyFile(stamp, filepath.Join(dir, "stamp.json")); err != nil {
+		return nil, err
+	}
+	d, err := rt.Digest(office)
+	if err != nil {
+		return nil, err
+	}
+	m := &officeManifest{Created: time.Now(), Sha: map[string]string{}, Digest: d["all"], Node: cfg.Node, BaseNote: note}
+	for _, f := range []string{"office.db", "base.db", "stamp.json"} {
+		if m.Sha[f], err = fileSha(filepath.Join(dir, f)); err != nil {
+			return nil, err
+		}
+	}
+	return m, writeJSON(filepath.Join(dir, "office.json"), m)
+}
+
+func (g *GoLive) officeStep() (bool, error) {
+	dir := GoLiveDir(g.Cfg)
+	if Seeded(g.Cfg.DBPath) {
+		return true, nil
+	}
+	var om officeManifest
+	if err := readJSON(filepath.Join(dir, "office.json"), &om); err != nil {
+		g.status(GoStatus{Step: "office changes not packed yet", Error: "run arsync-rt golive-pack on this laptop"})
+		return false, nil
+	}
+	var tm tillManifest
+	if err := readJSON(filepath.Join(dir, "till.json"), &tm); err != nil {
+		g.status(GoStatus{Step: "waiting for the till to join"})
+		return false, nil
+	}
+	src := filepath.Join(dir, "till.db")
+	if sha, err := fileSha(src); err != nil || sha != tm.Sha {
+		g.status(GoStatus{Step: "waiting for OneDrive to bring the till's copy"})
+		return false, nil
+	}
+	if g.Running() {
+		g.notify("golive-close", "The till has joined real-time sync. Close Aronium on this laptop for a minute to finish; it opens again normally.", 30*time.Minute)
+		g.status(GoStatus{Step: "waiting for Aronium to be closed on this laptop"})
+		return false, nil
+	}
+	for _, sfx := range []string{"-journal", "-wal"} {
+		if _, err := os.Stat(g.Cfg.DBPath + sfx); err == nil {
+			g.status(GoStatus{Step: "pos.db" + sfx + " exists; waiting"})
+			return false, nil
+		}
+	}
+	// The office must not have changed since it was packed: those changes
+	// are not in the till's copy.
+	cur, err := rt.Digest(g.Cfg.DBPath)
+	if err != nil {
+		return false, err
+	}
+	if cur["all"] != om.Digest {
+		g.status(GoStatus{Step: "office data changed after it was packed", Error: "not joined; pack again",
+			Owner: []string{"Something was changed in Aronium on the office laptop after it was prepared. Nothing is lost; the joining waits until it is prepared again."}})
+		return false, errors.New("office changed since packing")
+	}
+	work := filepath.Join(g.WorkDir, "joined.db")
+	if err := copyFile(src, work); err != nil {
+		return false, err
+	}
+	steps := []func() error{
+		func() error { return rt.Adopt(work, g.Cfg.Node, g.Cfg.Peer) },
+		func() error { return rt.CopyLocalTables(g.Cfg.DBPath, work, PerPCTables) },
+		func() error {
+			return rt.SetReceiptBlock(work, g.now().Year(), int64(OfficeBlock+len(tm.Renumbered)))
+		},
+		func() error { return rt.Integrity(work) },
+	}
+	for _, f := range steps {
+		if err := f(); err != nil {
+			os.Remove(work)
+			g.status(GoStatus{Step: "preparing the till's copy", Error: err.Error()})
+			return false, err
+		}
+	}
+	if g.Running() {
+		os.Remove(work)
+		return false, nil // opened meanwhile: next time
+	}
+	if _, err := g.backup("before-realtime"); err != nil {
+		return false, err
+	}
+	if err := copyFile(work, g.Cfg.DBPath); err != nil {
+		g.status(GoStatus{Step: "replacing pos.db", Error: err.Error()})
+		return false, err
+	}
+	os.Remove(work)
+	for _, f := range []string{"office.db", "base.db", "key.txt"} {
+		os.Remove(filepath.Join(dir, f))
+	}
+	g.notify("golive-done", "This laptop is now in real-time sync with the till. Use Aronium as normal.", 0)
+	g.status(GoStatus{Step: "office is live", Done: true, Owner: ownerNotes(tm)})
+	return true, nil
+}

@@ -149,6 +149,17 @@ func (d *DB) Seed(node string) (string, error) {
 	if err := d.begin(false); err != nil {
 		return "", err
 	}
+	tag, err := d.seedTx(node)
+	if err != nil {
+		d.rollback()
+		return "", err
+	}
+	return tag, d.commit()
+}
+
+// seedTx records the seed inside the caller's transaction and takes the
+// snapshot. The caller rolls back on error.
+func (d *DB) seedTx(node string) (string, error) {
 	var parts []string
 	for _, sp := range Replicated {
 		ti := d.sch[sp.Name]
@@ -157,7 +168,6 @@ func (d *DB) Seed(node string) (string, error) {
 		}
 		var mx, seq sql.NullInt64
 		if err := d.one("SELECT max(Id) FROM " + qi(sp.Name)).Scan(&mx); err != nil {
-			d.rollback()
 			return "", err
 		}
 		d.one("SELECT seq FROM sqlite_sequence WHERE name=?", sp.Name).Scan(&seq)
@@ -166,7 +176,6 @@ func (d *DB) Seed(node string) (string, error) {
 			m = seq.Int64
 		}
 		if err := d.setMeta("seed_max."+sp.Name, strconv.FormatInt(m, 10)); err != nil {
-			d.rollback()
 			return "", err
 		}
 		parts = append(parts, sp.Name+"="+strconv.FormatInt(m, 10))
@@ -176,15 +185,13 @@ func (d *DB) Seed(node string) (string, error) {
 	tag := hex.EncodeToString(sum[:8])
 	for k, v := range map[string]string{"node": node, "seed_tag": tag, "hlc": "0"} {
 		if err := d.setMeta(k, v); err != nil {
-			d.rollback()
 			return "", err
 		}
 	}
 	// Snapshot now, so anything Aronium writes before the triggers first go on
 	// is caught up by InstallTriggers.
 	if err := d.takeSnapshot(); err != nil {
-		d.rollback()
 		return "", err
 	}
-	return tag, d.commit()
+	return tag, nil
 }

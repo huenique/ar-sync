@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"time"
 
 	"github.com/huenique/ar-sync/rtsync/node"
 	"github.com/huenique/ar-sync/rtsync/rt"
@@ -37,6 +38,8 @@ func main() {
 		err = status(os.Args[2:])
 	case "kill":
 		err = kill(os.Args[2:])
+	case "golive-pack":
+		err = golivePack(os.Args[2:])
 	case "reconcile":
 		err = reconcileCmd(os.Args[2:])
 	case "verify":
@@ -101,13 +104,35 @@ func run(args []string) error {
 		w = f
 	}
 	lg := log.New(w, cfg.Node+" ", log.LstdFlags)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if !node.Seeded(cfg.DBPath) {
+		// Not live yet: take this laptop through the go-live first. Aronium is
+		// never stopped; until this finishes the laptop works exactly as before.
+		base := filepath.Dir(*cfgPath)
+		g := &node.GoLive{Cfg: cfg, Log: lg, WorkDir: filepath.Join(base, "state", "golive"),
+			BackupDir: filepath.Join(base, "backups"), Running: func() bool { return node.ProcessRunning(cfg.AroniumImage) }}
+		for {
+			done, err := g.Step()
+			if err != nil {
+				lg.Printf("go-live: %v", err)
+			}
+			if done {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(30 * time.Second):
+			}
+		}
+	}
+	go verifyLoop(ctx, cfg, lg)
 	n, err := node.New(cfg, lg)
 	if err != nil {
 		return err
 	}
 	defer n.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 	lg.Printf("started; listening on %s; peer %s at %v", cfg.Listen, cfg.Peer, cfg.PeerURLs)
 	err = n.Run(ctx)
 	if err == context.Canceled {

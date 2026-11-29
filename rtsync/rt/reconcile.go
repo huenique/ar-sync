@@ -42,6 +42,10 @@ type ReconcileInput struct {
 	Node string
 	// DryRun computes the report without writing Out.
 	DryRun bool
+	// RenumberFrom: office receipts whose number the till also used get the
+	// next numbers of the office's own block from here (e.g. 500001); the
+	// original number goes into the receipt's internal note. 0 keeps them.
+	RenumberFrom int64
 	// Accept writes even with list items (each keeps the till's value) once a
 	// person has read the list. Failed checks still stop it.
 	Accept bool
@@ -62,6 +66,8 @@ type ReconcileReport struct {
 	Written     bool             `json:"written"`
 	OK          bool             `json:"ok"` // every check passed and nothing is waiting on a person
 	StockByHand []string         `json:"stockByHand"`
+	Renumbered  []string         `json:"renumbered,omitempty"` // office receipts given a number in the office block
+	// TookStockByHand etc. are decided by Accept: the till's value is kept.
 }
 
 // ParseFingerprintLines reads max Ids out of an ar-sync fingerprint string
@@ -233,37 +239,52 @@ type reconciler struct {
 	touched        map[string]map[int64]bool // B inserts and B-side edits, for the tally
 	numbers        map[string]bool
 	clashes        int
+	schemaTag      string
 }
 
 // Reconcile compares base, mine and theirs, and (unless DryRun) writes theirs
 // plus B's own changes to Out with no _rt_ tables left in it.
 func Reconcile(in ReconcileInput) (*ReconcileReport, error) {
+	r, rep, err := planReconcile(in)
+	if err != nil || r == nil {
+		return rep, err
+	}
+	if in.DryRun {
+		return rep, nil
+	}
+	if !rep.OK && (!in.Accept || hasFail(rep.Checks)) {
+		return rep, nil // a person decides first; nothing written
+	}
+	return rep, r.write(r.schemaTag)
+}
+
+func planReconcile(in ReconcileInput) (*reconciler, *ReconcileReport, error) {
 	if in.Node == "" {
 		in.Node = "office"
 	}
 	if in.Out == "" && !in.DryRun {
-		return nil, fmt.Errorf("no output path")
+		return nil, nil, fmt.Errorf("no output path")
 	}
 	r := &reconciler{in: in, skipped: map[string]bool{}, theirs: map[string]rows3{}, mineRows: map[string]rows3{},
 		touched: map[string]map[int64]bool{},
 		rep:     &ReconcileReport{Inserts: map[string]int{}, Updates: map[string]int{}, GoneOnTill: map[string]int{}}}
 	var err error
 	if r.base, err = openRO(in.Base); err != nil {
-		return nil, fmt.Errorf("base: %w", err)
+		return nil, nil, fmt.Errorf("base: %w", err)
 	}
 	defer r.base.Close()
 	if r.mine, err = openRO(in.Mine); err != nil {
-		return nil, fmt.Errorf("office copy: %w", err)
+		return nil, nil, fmt.Errorf("office copy: %w", err)
 	}
 	defer r.mine.Close()
 	if r.th, err = openRO(in.Theirs); err != nil {
-		return nil, fmt.Errorf("till copy: %w", err)
+		return nil, nil, fmt.Errorf("till copy: %w", err)
 	}
 	defer r.th.Close()
 	// Schema from the till's file; the office file must have the same columns.
 	td, err := Open(in.Theirs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	r.sch = td.sch
 	schemaTag := td.SchemaTag()
@@ -276,10 +297,10 @@ func Reconcile(in ReconcileInput) (*ReconcileReport, error) {
 		for _, db := range []*sql.DB{r.mine, r.base} {
 			c, err := tableCols(db, sp.Name)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if strings.Join(c, ",") != strings.Join(ti.Cols, ",") {
-				return nil, fmt.Errorf("%s has different columns on the two laptops: update Aronium so both match first", sp.Name)
+				return nil, nil, fmt.Errorf("%s has different columns on the two laptops: update Aronium so both match first", sp.Name)
 			}
 		}
 	}
@@ -321,21 +342,16 @@ func Reconcile(in ReconcileInput) (*ReconcileReport, error) {
 			err = r.table(ti)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", sp.Name, err)
+			return nil, nil, fmt.Errorf("%s: %w", sp.Name, err)
 		}
 	}
 	if err := r.tally(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sort.Strings(r.rep.Items)
 	r.rep.OK = len(r.rep.Items) == 0 && len(r.rep.StockByHand) == 0 && !hasFail(r.rep.Checks)
-	if in.DryRun {
-		return r.rep, nil
-	}
-	if !r.rep.OK && (!in.Accept || hasFail(r.rep.Checks)) {
-		return r.rep, nil // a person decides first; nothing written
-	}
-	return r.rep, r.write(schemaTag)
+	r.schemaTag = schemaTag
+	return r, r.rep, nil
 }
 
 func hasFail(c []string) bool {
@@ -513,7 +529,7 @@ func (r *reconciler) table(ti *tableInfo) error {
 			r.add(Change{Table: t, Op: "I", GID: gid, Vals: v})
 			r.rep.Inserts[t]++
 			if t == "Document" {
-				r.receiptClash(cols, row, th)
+				r.receiptClash(cols, v, th)
 			}
 			if ti.Spec.Kind == KindID {
 				r.touch(t, id)
@@ -827,16 +843,17 @@ func (r *reconciler) write(schemaTag string) error {
 	return nil
 }
 
-// receiptClash lists an office receipt whose number the till also used: both
-// stay as printed unless a person renumbers one.
-func (r *reconciler) receiptClash(cols []string, row []any, th rows3) {
+// receiptClash handles an office receipt whose number the till also used:
+// renumbered into the office's block (RenumberFrom), else listed.
+func (r *reconciler) receiptClash(cols []string, v map[string]Value, th rows3) {
 	ni := -1
 	for i, c := range cols {
 		if c == "Number" {
 			ni = i
 		}
 	}
-	if ni < 0 {
+	nv, ok := v["Number"]
+	if ni < 0 || !ok || nv.S == nil {
 		return
 	}
 	if r.numbers == nil {
@@ -845,10 +862,30 @@ func (r *reconciler) receiptClash(cols []string, row []any, th rows3) {
 			r.numbers[canon(tr[ni])] = true
 		}
 	}
-	if r.numbers[canon(row[ni])] {
-		r.clashes++
+	old := *nv.S
+	if !r.numbers["s"+old] {
+		return
+	}
+	r.clashes++
+	if r.in.RenumberFrom <= 0 {
 		if r.clashes == 1 {
 			r.item("Document: office receipt numbers also used by different till sales (both kept as printed; Id remapped)")
 		}
+		return
 	}
+	prefix := old
+	if i := strings.LastIndexByte(old, '-'); i >= 0 {
+		prefix = old[:i+1]
+	} else {
+		prefix = ""
+	}
+	nn := fmt.Sprintf("%s%06d", prefix, r.in.RenumberFrom+int64(r.clashes-1))
+	v["Number"] = Value{S: &nn}
+	note := "Original receipt no. " + old + " (office laptop; renumbered when the laptops were joined)"
+	if iv, ok := v["InternalNote"]; ok && iv.S != nil && *iv.S != "" {
+		note = *iv.S + "; " + note
+	}
+	v["InternalNote"] = Value{S: &note}
+	r.rep.Renumbered = append(r.rep.Renumbered, old+" -> "+nn)
+	r.numbers["s"+nn] = true
 }
