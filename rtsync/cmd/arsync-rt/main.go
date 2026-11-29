@@ -4,6 +4,7 @@
 //	arsync-rt run    -config rt.json         run the sidecar
 //	arsync-rt status -config rt.json         print sync state as JSON
 //	arsync-rt kill   -config rt.json [-both] turn real-time sync off (one-writer sync resumes)
+//	arsync-rt relay-creds -config rt.json   print the relay config entry (no key in it)
 package main
 
 import (
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 
 	"github.com/huenique/ar-sync/rtsync/node"
+	"github.com/huenique/ar-sync/rtsync/relay"
 	"github.com/huenique/ar-sync/rtsync/rt"
 )
 
@@ -35,6 +37,8 @@ func main() {
 		err = status(os.Args[2:])
 	case "kill":
 		err = kill(os.Args[2:])
+	case "relay-creds":
+		err = relayCreds(os.Args[2:])
 	default:
 		usage()
 	}
@@ -45,7 +49,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: arsync-rt seed -db PATH -node NAME | run -config FILE | status -config FILE | kill -config FILE [-both]")
+	fmt.Fprintln(os.Stderr, "usage: arsync-rt seed -db PATH -node NAME | run -config FILE | status -config FILE | kill -config FILE [-both] | relay-creds -config FILE")
 	os.Exit(2)
 }
 
@@ -125,8 +129,10 @@ func status(args []string) error {
 	defer e.Close()
 	last, _ := e.LastSeq(cfg.Peer)
 	ack, _ := e.GetMeta("ack." + cfg.Peer)
+	route, _ := e.GetMeta("route")
 	out := map[string]any{"node": cfg.Node, "seed": e.SeedTag(), "schema": e.SchemaTag(),
-		"triggersOn": e.TriggersOn(), "appliedFromPeer": last, "peerAcked": ack}
+		"triggersOn": e.TriggersOn(), "appliedFromPeer": last, "peerAcked": ack,
+		"route": route, "relayUrl": cfg.RelayURL}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(out)
@@ -160,4 +166,28 @@ func kill(args []string) error {
 	}
 	fmt.Println("kill file written:", target)
 	return nil
+}
+
+// relayCreds prints the store's entry for the relay's stores.json: the store
+// id and sha256 of each laptop's token. Neither reveals the key, and the
+// encryption key is derived separately, so the relay can still read nothing.
+func relayCreds(args []string) error {
+	fs := flag.NewFlagSet("relay-creds", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	fs.Parse(args)
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	k, err := relay.Derive(cfg.Key)
+	if err != nil {
+		return err
+	}
+	entry := map[string]map[string]string{k.StoreID: {
+		cfg.Node: relay.TokenHash(k.Token(cfg.Node)),
+		cfg.Peer: relay.TokenHash(k.Token(cfg.Peer)),
+	}}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(map[string]any{"stores": entry})
 }

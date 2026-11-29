@@ -151,6 +151,7 @@ func (n *Node) checkKill() bool {
 	h.Killed, h.Draining, h.Aronium = true, false, false
 	n.final = &h
 	n.killed = true
+	n.relayFinal()
 	if n.cfg.ShareDir != "" {
 		// Leave the final state in the shared folder for a peer without LAN.
 		raw, _ := json.Marshal(ackFile{Node: n.cfg.Node, Applied: n.peer.MaxSeq, Hello: h})
@@ -177,6 +178,7 @@ func (n *Node) drained() (bool, string) {
 	if err := n.PublishShare(); err != nil {
 		return false, "shared folder: " + err.Error()
 	}
+	n.relayStep(ctx)
 	p := n.peer
 	if p.Node == "" {
 		return false, "no word from the other laptop yet"

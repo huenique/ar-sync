@@ -57,6 +57,7 @@ func (n *Node) Step(ctx context.Context) {
 		n.setStatus(func(s *Status) { s.Paused = "" })
 	}
 	n.showNotices()
+	n.relayStep(ctx)
 	if n.cfg.Role == "till" {
 		n.checkRestart()
 	} else {
