@@ -18,3 +18,7 @@ testresults/
 
 # rtsync build output
 rtsync/*.exe
+rt/
+rtbin/
+rt.json
+rt.log

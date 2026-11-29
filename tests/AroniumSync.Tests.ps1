@@ -1281,6 +1281,41 @@ Describe 'Real-time sync hooks (<Kind> DB)' -ForEach $Cases {
         Get-RtToastId -Kind 'prices' -Text 'a' | Should -Be (Get-RtToastId -Kind 'prices' -Text 'b')
     }
 
+    It 'never restores over pos.db once real-time sync is set up on the viewing laptop' {
+        $B = $L.B
+        Invoke-Publish -Config $A -Now $Now -HostName 'LAPTOP-A' | Should -Be 'published'
+        Set-Content -LiteralPath (Get-RtConfigPath -Config $B) -Value '{}'
+        $before = Get-FileSha256 $B.dbPath
+        Invoke-Check -Config $B -Now $Now | Should -Be 'realtime'
+        Get-FileSha256 $B.dbPath | Should -Be $before
+    }
+
+    It 'the office laptop makes the shared key; the till waits for it, then both write rt.json' {
+        $B = $L.B
+        Initialize-RtConfig -Config $A | Should -BeNullOrEmpty
+        $pb = Initialize-RtConfig -Config $B
+        $kb = (Read-JsonFile $pb).key
+        $kb | Should -Match '^[0-9a-f]{64}$'
+        $pa = Initialize-RtConfig -Config $A
+        $ra = Read-JsonFile $pa
+        $ra.key | Should -Be $kb
+        $ra.node | Should -Be 'A'
+        $ra.role | Should -Be 'till'
+        $ra.listen | Should -Be '127.0.0.1:47800'
+        (Read-JsonFile $pb).role | Should -Be 'office'
+        Write-JsonFile -Path (Join-Path (Get-RtGoLiveDir -Config $A) 'settings.json') -Object @{ relayUrl = 'https://relay.example/rt' }
+        (Read-JsonFile (Initialize-RtConfig -Config $A)).relayUrl | Should -Be 'https://relay.example/rt'
+        (Read-JsonFile (Initialize-RtConfig -Config $A)).key | Should -Be $kb
+    }
+
+    It 'the real-time task runs hidden, at logon and every 15 minutes, with no time limit' {
+        $x = [xml](Get-RtTaskXml -ScriptPath 'C:\x\rt-run.ps1' -UserId 'PC\u')
+        $x.Task.Settings.ExecutionTimeLimit | Should -Be 'PT0S'
+        $x.Task.Settings.MultipleInstancesPolicy | Should -Be 'IgnoreNew'
+        $x.Task.Triggers.TimeTrigger.Repetition.Interval | Should -Be 'PT15M'
+        $x.Task.Actions.Exec.Arguments | Should -Match 'WindowStyle Hidden'
+    }
+
     It 'after real-time sync is turned off, the viewing laptop takes its data as the new baseline' {
         $B = $L.B
         Add-TestSale -Database $B.dbPath

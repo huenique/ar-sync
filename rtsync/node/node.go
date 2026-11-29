@@ -714,9 +714,12 @@ func (n *Node) Run(ctx context.Context) error {
 
 // LocalURLs lists http://<ipv4>:<port> for this machine's LAN addresses.
 func LocalURLs(listen string) []string {
-	_, port, err := net.SplitHostPort(listen)
+	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
 		port = "47800"
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil // listening on this laptop only: no LAN address to offer
 	}
 	var out []string
 	ifs, _ := net.Interfaces()
