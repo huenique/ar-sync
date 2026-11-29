@@ -106,6 +106,7 @@ func (d *DB) ExtractSettled(since int64, limit int, settleMs int64) (*Batch, err
 			if c.Delta == 0 {
 				continue
 			}
+			c.Src = d.stockSrc(r.seq, r.rid.Int64, r.keyv.String, r.wall)
 		case "D":
 			if c.GID, err = d.logGID(ti, r.rid.Int64, r.keyv.String); err != nil {
 				return nil, err

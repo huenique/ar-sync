@@ -466,7 +466,8 @@ function Invoke-RtNotify {
     }
     if ($Text.Length -gt 300) { $Text = $Text.Substring(0, 300) }
     $ok = @($Buttons | Where-Object { $_ -in @('restart-aronium', 'restart-later') })
-    Show-SyncToast -Config $Config -Kind ('rt-' + $Kind) -Text $Text -Buttons $ok -Persistent:($Kind -in @('paused', 'killed'))
+    # A possible double stock entry stays on screen until someone has seen it.
+    Show-SyncToast -Config $Config -Kind ('rt-' + $Kind) -Text $Text -Buttons $ok -Persistent:($Kind -in @('paused', 'killed', 'double-entry'))
     return 'shown'
 }
 

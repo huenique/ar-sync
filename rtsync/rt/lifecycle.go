@@ -268,10 +268,14 @@ func (d *DB) TriggersOn() bool {
 // Prune deletes this laptop's log rows the peer has applied (seq <= acked)
 // and that are older than keepMs. Returns rows removed.
 func (d *DB) Prune(acked int64, keepMs int64) (int64, error) {
-	r, err := d.exec("DELETE FROM _rt_log WHERE seq <= ? AND hlc IS NOT NULL AND wall < ?", acked, time.Now().UnixMilli()-keepMs)
+	cut := time.Now().UnixMilli() - keepMs
+	r, err := d.exec("DELETE FROM _rt_log WHERE seq <= ? AND hlc IS NOT NULL AND wall < ?", acked, cut)
 	if err != nil {
 		return 0, err
 	}
+	// Double-entry bookkeeping only needs the last few minutes.
+	d.exec("DELETE FROM _rt_srecv WHERE hlc < ?", cut<<hlcShift)
+	d.exec("DELETE FROM _rt_dupown WHERE seq NOT IN (SELECT seq FROM _rt_log)")
 	return r.RowsAffected()
 }
 

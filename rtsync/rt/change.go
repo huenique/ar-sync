@@ -67,6 +67,9 @@ type Change struct {
 	GID   string           `json:"gid"`
 	Vals  map[string]Value `json:"v,omitempty"`
 	Delta float64          `json:"d,omitempty"`
+	// Src: what caused a Stock change on the laptop that made it (SrcSale,
+	// SrcCatchUp, or "" for anything else). Used only for the double-entry warning.
+	Src string `json:"src,omitempty"`
 }
 
 // Batch is a run of one laptop's changes, seq From..To inclusive. To can be
@@ -112,15 +115,16 @@ func (d *DB) stamp() error {
 		rid       sql.NullInt64
 		keyv      sql.NullString
 		cols      sql.NullString
+		delta     sql.NullFloat64
 	}
-	rows, err := d.query("SELECT seq,tbl,op,rid,keyv,cols,wall FROM _rt_log WHERE hlc IS NULL ORDER BY seq")
+	rows, err := d.query("SELECT seq,tbl,op,rid,keyv,cols,wall,delta FROM _rt_log WHERE hlc IS NULL ORDER BY seq")
 	if err != nil {
 		return err
 	}
 	var todo []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.seq, &r.tbl, &r.op, &r.rid, &r.keyv, &r.cols, &r.wall); err != nil {
+		if err := rows.Scan(&r.seq, &r.tbl, &r.op, &r.rid, &r.keyv, &r.cols, &r.wall, &r.delta); err != nil {
 			rows.Close()
 			return err
 		}
@@ -137,6 +141,11 @@ func (d *DB) stamp() error {
 			return err
 		}
 		ti := d.sch[r.tbl]
+		if ti != nil && r.op == "S" && r.delta.Float64 != 0 {
+			if err := d.checkOwnStock(r.seq, r.rid.Int64, r.keyv.String, r.delta.Float64, r.wall, h); err != nil {
+				return err
+			}
+		}
 		if ti == nil || r.op == "S" {
 			continue
 		}

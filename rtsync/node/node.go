@@ -57,6 +57,10 @@ type Config struct {
 	// StuckSec: a peer change that keeps failing this long is set aside and
 	// reported (default 300).
 	StuckSec int `json:"stuckSec"`
+	// DupWindowSec: two equal stock changes (not sales) for one product, one on
+	// each laptop, this close together raise a "possible double entry"
+	// warning (default 600).
+	DupWindowSec int `json:"dupWindowSec"`
 }
 
 func (c *Config) defaults() {
@@ -74,6 +78,9 @@ func (c *Config) defaults() {
 	}
 	if c.StuckSec == 0 {
 		c.StuckSec = 300
+	}
+	if c.DupWindowSec == 0 {
+		c.DupWindowSec = 600
 	}
 	if c.OpenHour == 0 {
 		c.OpenHour = 8
@@ -155,6 +162,7 @@ func New(cfg Config, lg *log.Logger) (*Node, error) {
 		eng.Close()
 		return nil, fmt.Errorf("database node %q does not match config %q (%v)", n, cfg.Node, err)
 	}
+	eng.SetDupWindow(time.Duration(cfg.DupWindowSec) * time.Second)
 	if lg == nil {
 		lg = log.New(io.Discard, "", 0)
 	}

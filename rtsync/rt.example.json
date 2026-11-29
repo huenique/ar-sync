@@ -9,5 +9,6 @@
   "shareDir": "C:\Users\USER\OneDrive\aronium",
   "notifyCmd": ["C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "C:\Users\USER\AppData\Local\AroniumSync\rt-notify.ps1"],
   "laterFile": "C:\Users\USER\AppData\Local\AroniumSync\state\rt-later.flag",
-  "openHour": 8
+  "openHour": 8,
+  "dupWindowSec": 600
 }

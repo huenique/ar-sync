@@ -56,6 +56,7 @@ func (n *Node) Step(ctx context.Context) {
 	} else if !n.draining() {
 		n.setStatus(func(s *Status) { s.Paused = "" })
 	}
+	n.showNotices()
 	if n.cfg.Role == "till" {
 		n.checkRestart()
 	} else {
@@ -66,6 +67,21 @@ func (n *Node) Step(ctx context.Context) {
 			n.log.Printf("shared folder: %v", err)
 		}
 		n.lastShare = n.Now()
+	}
+}
+
+// showNotices shows what the engine queued (possible double stock entries).
+// Each one is shown: a second product's warning must not be swallowed by the
+// once-per-kind limit.
+func (n *Node) showNotices() {
+	var ns []rt.Notice
+	if err := n.Engine(func(e *rt.DB) error { var err error; ns, err = e.TakeNotices(); return err }); err != nil {
+		n.log.Printf("notices: %v", err)
+		return
+	}
+	for _, x := range ns {
+		delete(n.lastToast, x.Kind)
+		n.toast(x.Kind, x.Text, 0)
 	}
 }
 

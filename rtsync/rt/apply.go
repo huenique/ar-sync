@@ -382,9 +382,12 @@ func (d *DB) applyStock(ti *tableInfo, c *Change) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		_, err = d.exec("INSERT INTO Stock(ProductId,WarehouseId,Quantity) VALUES(?,?,?)", keys[0], keys[1], c.Delta)
+		if _, err = d.exec("INSERT INTO Stock(ProductId,WarehouseId,Quantity) VALUES(?,?,?)", keys[0], keys[1], c.Delta); err != nil {
+			return err
+		}
 	}
-	return err
+	// Applied either way; this only warns about a possible double entry.
+	return d.checkIncomingStock(c, keys)
 }
 
 // ApplyError says which change of a batch failed; the sidecar uses it to set a

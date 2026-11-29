@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -20,6 +21,9 @@ type DB struct {
 	sch  map[string]*tableInfo
 	// setAside: per origin, a seq the sidecar gave up on after it kept failing.
 	setAside map[string]int64
+	// dupWindow: how far apart two stock entries may be and still be flagged
+	// as a possible double entry (see dupstock.go).
+	dupWindow time.Duration
 }
 
 type fkInfo struct{ Col, Parent string }
@@ -57,6 +61,15 @@ func Open(path string) (*DB, error) {
 	if err := d.loadSchema(); err != nil {
 		d.Close()
 		return nil, err
+	}
+	// Databases seeded before a sync table was added get it now.
+	var seeded int
+	d.one("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='_rt_meta'").Scan(&seeded)
+	if seeded > 0 {
+		if _, err := d.exec(dupDDL); err != nil {
+			d.Close()
+			return nil, err
+		}
 	}
 	return d, nil
 }
@@ -182,7 +195,7 @@ CREATE TABLE IF NOT EXISTS _rt_conflict(at INTEGER NOT NULL, tbl TEXT, gid TEXT,
 `
 
 func (d *DB) ensureMeta() error {
-	_, err := d.exec(metaDDL)
+	_, err := d.exec(metaDDL + dupDDL)
 	return err
 }
 
