@@ -1261,6 +1261,16 @@ Describe 'Real-time sync hooks (<Kind> DB)' -ForEach $Cases {
         { Invoke-RtNotify -Config $A -Kind 'bad kind;' -Text 'x' } | Should -Throw
     }
 
+    It 'shows a possible double stock entry as a toast that stays, with no buttons' {
+        $t = "Possible double entry: PVC 1/2'' elbow +2 was entered on both laptops. Check stock."
+        Invoke-RtNotify -Config $A -Kind 'double-entry' -Text $t | Should -Be 'shown'
+        Should -Invoke Show-SyncToast -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'rt-double-entry' -and $Text -eq $t -and $Persistent -and @($Buttons).Count -eq 0 }
+        Invoke-RtNotify -Config $A -Kind 'prices' -Text 'x' | Should -Be 'shown'
+        Should -Invoke Show-SyncToast -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter {
+            $Kind -eq 'rt-prices' -and -not $Persistent }
+    }
+
     It 'after real-time sync is turned off, the viewing laptop takes its data as the new baseline' {
         $B = $L.B
         Add-TestSale -Database $B.dbPath
