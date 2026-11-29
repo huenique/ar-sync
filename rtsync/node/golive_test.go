@@ -47,6 +47,15 @@ func TestGoLiveUnattended(t *testing.T) {
 	if done, err := gb.Step(); done || err != nil {
 		t.Fatalf("office joined before the till: %v %v", done, err)
 	}
+	// Waiting moved the office's receipts into its block already (1 own receipt).
+	if n := scalar(t, bdb, "SELECT Value FROM Counter WHERE Name LIKE 'Document.200.%'"); n != "500001" {
+		t.Fatalf("office counter while waiting %s", n)
+	}
+	// The owner keeps working on the office laptop after it was packed.
+	sale(t, bdb, "26-200-500002", 1, 4)
+	execSQL(t, bdb, "UPDATE Product SET Price=12 WHERE Name='Nail'")
+	execSQL(t, bdb, "INSERT INTO Product(Name,Code,Price) VALUES('Latch','L',30)")
+	execSQL(t, bdb, "UPDATE Counter SET Value=500002 WHERE Name LIKE 'Document.200.%'")
 	if done, err := ga.Step(); !done || err != nil {
 		t.Fatalf("till: %v %v", done, err)
 	}
@@ -67,8 +76,8 @@ func TestGoLiveUnattended(t *testing.T) {
 	}
 	bdb = open(t, pb)
 	defer bdb.Close()
-	if n := scalar(t, bdb, "SELECT Value FROM Counter WHERE Name LIKE 'Document.200.%'"); n != "500001" {
-		t.Fatalf("office counter %s", n)
+	if n := scalar(t, bdb, "SELECT Value FROM Counter WHERE Name LIKE 'Document.200.%'"); n != "500002" {
+		t.Fatalf("office counter after joining %s", n)
 	}
 
 	nodes := map[string]*Node{}
@@ -92,7 +101,7 @@ func TestGoLiveUnattended(t *testing.T) {
 	for _, n := range nodes {
 		n.Tick()
 	}
-	sale(t, bdb, "26-200-500002", 2, 1)
+	sale(t, bdb, "26-200-500003", 2, 1)
 	for i := 0; i < 4; i++ {
 		settle()
 		for _, n := range nodes {
@@ -106,7 +115,16 @@ func TestGoLiveUnattended(t *testing.T) {
 	if sa != sb {
 		t.Fatalf("differ\nA %s\nB %s", sa, sb)
 	}
-	if !strings.Contains(sa, "26-200-500001") || strings.Count(sa, "26-200-000002") != 1 {
-		t.Fatalf("unexpected receipts: %s", sa)
+	for _, want := range []string{"26-200-500001", "26-200-500002", "26-200-500003", "Latch:30", "Nail:12"} {
+		if !strings.Contains(sa, want) {
+			t.Fatalf("missing %s: %s", want, sa)
+		}
+	}
+	if strings.Count(sa, "26-200-000002") != 1 || strings.Count(sa, "26-200-500002") != 1 {
+		t.Fatalf("receipts twice: %s", sa)
+	}
+	// Nail: 1000 -2 (till) -4 (office, after packing) -1 (till, after the copy)
+	if !strings.Contains(sa, "Nail=993") {
+		t.Fatalf("stock: %s", sa)
 	}
 }

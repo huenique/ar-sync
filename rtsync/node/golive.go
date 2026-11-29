@@ -410,10 +410,17 @@ func (g *GoLive) officeStep() (bool, error) {
 		g.status(GoStatus{Step: "office changes not packed yet", Error: "run arsync-rt golive-pack on this laptop"})
 		return false, nil
 	}
+	// Receipts made here while waiting already use the office block, so they
+	// never take a number the till uses.
+	g.officeBlockNow(dir)
 	var tm tillManifest
 	if err := readJSON(filepath.Join(dir, "till.json"), &tm); err != nil {
 		g.status(GoStatus{Step: "waiting for the till to join"})
 		return false, nil
+	}
+	if tm.Report == nil || len(tm.Report.Lines) == 0 {
+		g.status(GoStatus{Step: "till's copy has no merge report", Error: "cannot carry this laptop's later edits over"})
+		return false, errors.New("till.json without lines")
 	}
 	src := filepath.Join(dir, "till.db")
 	if sha, err := fileSha(src); err != nil || sha != tm.Sha {
@@ -431,26 +438,47 @@ func (g *GoLive) officeStep() (bool, error) {
 			return false, nil
 		}
 	}
-	// The office must not have changed since it was packed: those changes
-	// are not in the till's copy.
+	// Edits made here after packing are not in the till's copy: they are
+	// carried over as this laptop's own changes (the packed copy is their base).
 	cur, err := rt.Digest(g.Cfg.DBPath)
 	if err != nil {
 		return false, err
 	}
-	if cur["all"] != om.Digest {
-		g.status(GoStatus{Step: "office data changed after it was packed", Error: "not joined; pack again",
-			Owner: []string{"Something was changed in Aronium on the office laptop after it was prepared. Nothing is lost; the joining waits until it is prepared again."}})
-		return false, errors.New("office changed since packing")
+	changed := cur["all"] != om.Digest
+	packed := filepath.Join(g.WorkDir, "packed.db")
+	if changed {
+		if sha, err := fileSha(filepath.Join(dir, "office.db")); err != nil || sha != om.Sha["office.db"] {
+			g.status(GoStatus{Step: "waiting for the packed copy of this laptop", Error: "office.db missing or changed"})
+			return false, nil
+		}
+		if err := copyFile(filepath.Join(dir, "office.db"), packed); err != nil {
+			return false, err
+		}
 	}
 	work := filepath.Join(g.WorkDir, "joined.db")
 	if err := copyFile(src, work); err != nil {
 		return false, err
 	}
+	var carry *rt.CarryReport
 	steps := []func() error{
 		func() error { return rt.Adopt(work, g.Cfg.Node, g.Cfg.Peer) },
-		func() error { return rt.CopyLocalTables(g.Cfg.DBPath, work, PerPCTables) },
 		func() error {
-			return rt.SetReceiptBlock(work, g.now().Year(), int64(OfficeBlock+len(tm.Renumbered)))
+			return rt.CopyLocalTables(g.Cfg.DBPath, work, append(append([]string{}, PerPCTables...), "Counter"))
+		},
+		func() error {
+			if !changed {
+				return nil
+			}
+			var err error
+			carry, err = rt.CarryOver(work, packed, g.Cfg.DBPath, tm.Report.Lines, "office")
+			return err
+		},
+		func() error {
+			n := int64(OfficeBlock + len(tm.Renumbered))
+			if carry != nil {
+				n += int64(len(carry.Renumbered))
+			}
+			return rt.SetReceiptBlock(work, g.now().Year(), n)
 		},
 		func() error { return rt.Integrity(work) },
 	}
@@ -473,10 +501,47 @@ func (g *GoLive) officeStep() (bool, error) {
 		return false, err
 	}
 	os.Remove(work)
+	os.Remove(packed)
 	for _, f := range []string{"office.db", "base.db", "key.txt"} {
 		os.Remove(filepath.Join(dir, f))
 	}
+	notes := ownerNotes(tm)
+	if carry != nil {
+		notes = append(notes, fmt.Sprintf("edits made on the office laptop while waiting, carried over: %d added, %d changed, %d deleted, %d stock changes",
+			sum(carry.Inserts), sum(carry.Updates), sum(carry.Deletes), carry.Stock))
+		for _, r := range carry.Renumbered {
+			notes = append(notes, "office receipt renumbered "+r+" (the old number is in the receipt's internal note)")
+		}
+		notes = append(notes, carry.Notes...)
+	}
 	g.notify("golive-done", "This laptop is now in real-time sync with the till. Use Aronium as normal.", 0)
-	g.status(GoStatus{Step: "office is live", Done: true, Owner: ownerNotes(tm)})
+	g.status(GoStatus{Step: "office is live", Done: true, Owner: notes})
 	return true, nil
+}
+
+func sum(m map[string]int) int {
+	n := 0
+	for _, v := range m {
+		n += v
+	}
+	return n
+}
+
+// officeBlockNow moves this laptop's receipt counter into the office block
+// before the join (a short write; Aronium reads the counter fresh each sale).
+func (g *GoLive) officeBlockNow(dir string) {
+	var st struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	if readJSON(filepath.Join(dir, "stamp.json"), &st) != nil {
+		return
+	}
+	line := rt.ParseFingerprintLines(st.Fingerprint)["Document"]
+	own, err := rt.CountAbove(g.Cfg.DBPath, "Document", line)
+	if err != nil {
+		return
+	}
+	if err := rt.SetReceiptBlock(g.Cfg.DBPath, g.now().Year(), int64(OfficeBlock)+own); err != nil {
+		g.Log.Printf("receipt block: %v", err)
+	}
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.3
+
+- **The office laptop can be used while it waits for the till.**
+  - Edits, sales, deletes and stock changes made after it was packed are carried over when it joins. They are applied as its own logged changes, so they reach the till too. Nothing blocks, and nothing has to be retyped.
+  - While it waits, its receipt counter is already in the office block (500000 and up), so its sales never take a number the till uses. A receipt that still clashes is renumbered, with the old number kept in its internal note.
+  - It joins only when Aronium is closed on it. It never closes Aronium itself.
+
 ## v1.1.2
 
 - The real-time sidecar refuses to start a second copy on the same laptop. It holds 127.0.0.1:47801 while it runs.

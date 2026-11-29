@@ -530,3 +530,15 @@ func colDef(create, col string) string {
 	}
 	return ""
 }
+
+// CountAbove counts rows of a table with Id above n.
+func CountAbove(path, table string, n int64) (int64, error) {
+	db, err := openRO(path)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var c int64
+	err = db.QueryRow("SELECT count(*) FROM "+qi(table)+" WHERE Id > ?", n).Scan(&c)
+	return c, err
+}
