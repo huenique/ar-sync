@@ -466,9 +466,22 @@ function Invoke-RtNotify {
     }
     if ($Text.Length -gt 300) { $Text = $Text.Substring(0, 300) }
     $ok = @($Buttons | Where-Object { $_ -in @('restart-aronium', 'restart-later') })
-    # A possible double stock entry stays on screen until someone has seen it.
-    Show-SyncToast -Config $Config -Kind ('rt-' + $Kind) -Text $Text -Buttons $ok -Persistent:($Kind -in @('paused', 'killed', 'double-entry'))
+    # A possible double stock entry stays on screen until someone has seen it, and each product
+    # gets its own toast: a delivery entered twice warns for many lines at once.
+    Show-SyncToast -Config $Config -Kind ('rt-' + $Kind) -Text $Text -Buttons $ok -Persistent:($Kind -in @('paused', 'killed', 'double-entry')) `
+        -Id (Get-RtToastId -Kind $Kind -Text $Text)
     return 'shown'
+}
+
+function Get-RtToastId {
+    # Toast id for a sidecar notice. One per kind (a repeat replaces the old toast), except
+    # double-entry warnings: one per text, so different products stack and a repeat still replaces.
+    param([Parameter(Mandatory)][string]$Kind, [string]$Text = '')
+    $id = 'aronium-sync-rt-' + $Kind
+    if ($Kind -ne 'double-entry') { return $id }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text)) } finally { $sha.Dispose() }
+    return $id + '-' + (($h[0..5] | ForEach-Object { $_.ToString('x2') }) -join '')
 }
 
 function Show-ConfirmBox {
@@ -487,13 +500,14 @@ function Show-ConfirmBox {
 
 function Show-SyncToast {
     # Every toast is also written to sync.log (Focus Assist can hide toasts).
-    # Kind doubles as the toast id, so a repeat replaces the old toast instead of stacking.
+    # Kind doubles as the toast id (unless Id is given), so a repeat replaces the old toast instead of stacking.
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$Kind,
         [Parameter(Mandatory)][string]$Text,
         [string[]]$Buttons = @(),
-        [switch]$Persistent
+        [switch]$Persistent,
+        [string]$Id = ''
     )
     Write-SyncLog -Config $Config -Level TOAST -Message ("[{0}] {1}" -f $Kind, $Text)
     if (-not (Get-Module -ListAvailable -Name BurntToast)) {
@@ -517,7 +531,8 @@ function Show-SyncToast {
         if ($btns.Count -gt 0) { $contentArgs.Actions = New-BTAction -Buttons $btns }
         if ($Persistent) { $contentArgs.Scenario = 'Reminder' }
         $content = New-BTContent @contentArgs
-        Submit-BTNotification -Content $content -UniqueIdentifier ('aronium-sync-' + $Kind)
+        if (-not $Id) { $Id = 'aronium-sync-' + $Kind }
+        Submit-BTNotification -Content $content -UniqueIdentifier $Id
     } catch {
         Write-SyncLog -Config $Config -Level WARN -Message ("Toast failed: " + $_.Exception.Message)
     }

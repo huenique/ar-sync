@@ -1264,11 +1264,21 @@ Describe 'Real-time sync hooks (<Kind> DB)' -ForEach $Cases {
     It 'shows a possible double stock entry as a toast that stays, with no buttons' {
         $t = "Possible double entry: PVC 1/2'' elbow +2 was entered on both laptops. Check stock."
         Invoke-RtNotify -Config $A -Kind 'double-entry' -Text $t | Should -Be 'shown'
+        $id = Get-RtToastId -Kind 'double-entry' -Text $t
         Should -Invoke Show-SyncToast -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter {
-            $Kind -eq 'rt-double-entry' -and $Text -eq $t -and $Persistent -and @($Buttons).Count -eq 0 }
+            $Kind -eq 'rt-double-entry' -and $Text -eq $t -and $Persistent -and @($Buttons).Count -eq 0 -and $Id -eq $id }
         Invoke-RtNotify -Config $A -Kind 'prices' -Text 'x' | Should -Be 'shown'
         Should -Invoke Show-SyncToast -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter {
-            $Kind -eq 'rt-prices' -and -not $Persistent }
+            $Kind -eq 'rt-prices' -and -not $Persistent -and $Id -eq 'aronium-sync-rt-prices' }
+    }
+
+    It 'gives each double-entry product its own toast, so a delivery entered twice shows every line' {
+        $nail = Get-RtToastId -Kind 'double-entry' -Text 'Possible double entry: Nail +2 was entered on both laptops. Check stock.'
+        $rebar = Get-RtToastId -Kind 'double-entry' -Text 'Possible double entry: Rebar +5 was entered on both laptops. Check stock.'
+        $nail | Should -Match '^aronium-sync-rt-double-entry-[0-9a-f]{12}$'
+        $rebar | Should -Not -Be $nail
+        Get-RtToastId -Kind 'double-entry' -Text 'Possible double entry: Nail +2 was entered on both laptops. Check stock.' | Should -Be $nail
+        Get-RtToastId -Kind 'prices' -Text 'a' | Should -Be (Get-RtToastId -Kind 'prices' -Text 'b')
     }
 
     It 'after real-time sync is turned off, the viewing laptop takes its data as the new baseline' {
