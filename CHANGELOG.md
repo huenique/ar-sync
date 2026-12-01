@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2.0
+
+- **The encrypted relay is now the main route between the two laptops.**
+  - Changes go through `https://mesh.silongstrategies.com/rtsync` within seconds, wherever the laptops are.
+  - Everything is encrypted on the laptops. The relay only stores and forwards ciphertext, and the store's key never leaves the laptops.
+  - OneDrive stays as the backup route. The laptops switch to it after 60 seconds without the relay, and switch back when the relay answers again. No change is applied twice.
+  - Turned on by `relayUrl` in `OneDriveroniumt-golive\settings.json`. The sidecar picks it up when this update installs. Aronium isn't restarted.
+- **The office laptop's receipts stay in their own number block every year.**
+  - Aronium numbers receipts per year, so on Jan 1 the office laptop's counter would start again at 1 and clash with the till.
+  - Through December, the office laptop now creates next year's counter at 500000 ahead of time. Its first receipt of 2027 is `27-200-500001`, even if it's made at midnight.
+  - The till's numbering is unchanged.
+
 ## v1.1.9
 
 - **Fix:** if the till's merge keeps failing, it now keeps one backup of `pos.db` per office package instead of one per attempt. After three failures in a row it retries every 10 minutes. Before this, a lasting error meant a new 16 MB backup every 30 seconds. Found by running the till's real update path end to end from v1.0.4.

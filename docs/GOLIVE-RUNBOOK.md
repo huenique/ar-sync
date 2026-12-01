@@ -85,3 +85,10 @@ LAPTOP-MB7LH62P ver=v1.1.9 role=seller rtTask=Running sidecars=1 aronium=True rt
 - **For long jobs**, wrap them in `nohup … &` on silong. SSH drops long sessions.
 - **Status now:** `/opt/meshcentral/rtreport.sh`. Live progress on a laptop: `dofile.sh "$X" rtstat.ps1`.
 - **Never** force-kill Aronium. Never print customer names, emails or phones.
+
+## Relay (since v1.2.0)
+
+- Route order: relay (`https://mesh.silongstrategies.com/rtsync`), then OneDrive after 60 s without the relay.
+- Turned on by `OneDrive\aronium\rt-golive\settings.json` (`relayUrl`), written Dec 1, 2026. The store is registered in `/etc/rtsync-relay/stores.json` on `silong` (store id and token hashes only, no key).
+- Check: `docker logs --tail 20 rtsync-relay` on `silong` shows each laptop's pushes and acks. `rt.log` on a laptop shows `route: relay -> share` when it falls back.
+- More: `rtsync/RELAY.md`.
