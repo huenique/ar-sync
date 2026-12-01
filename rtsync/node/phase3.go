@@ -58,9 +58,14 @@ func (n *Node) Step(ctx context.Context) {
 		n.setStatus(func(s *Status) { s.Paused = "" })
 	}
 	n.showNotices()
+	n.relayStep(ctx)
 	n.checkRestart() // both laptops reload new prices when idle
 	if n.cfg.Role != "till" {
 		n.checkOfficeZ()
+		if n.Now().Sub(n.lastBlock) >= time.Minute {
+			n.lastBlock = n.Now()
+			n.checkReceiptBlock()
+		}
 	}
 	if n.Now().Sub(n.lastDelivery) >= time.Minute {
 		n.lastDelivery = n.Now()
@@ -219,6 +224,29 @@ func (n *Node) checkRestart() {
 	}
 	if !n.laterClicked() {
 		n.toast("prices", n.pricesMsg(), retoastEvery, "restart-aronium", "restart-later")
+	}
+}
+
+// ---------------------------------------------------------------- office: receipt block
+
+// checkReceiptBlock keeps the office laptop's receipts in its own number block
+// (OfficeBlock+1 up) every year. Aronium counts receipts per year, so on Jan 1
+// a fresh counter would start at 1 and clash with the till. Through December
+// next year's counter is made ahead of time, so even a sale at 00:00 lands in
+// the block.
+func (n *Node) checkReceiptBlock() {
+	now := n.Now()
+	years := []int{now.Year()}
+	if now.Month() == time.December {
+		years = append(years, now.Year()+1)
+	}
+	for _, y := range years {
+		moved, err := rt.EnsureReceiptBlock(n.cfg.DBPath, y, OfficeBlock)
+		if err != nil {
+			n.log.Printf("receipt block %d: %v", y, err)
+		} else if moved {
+			n.log.Printf("receipt block %d: office receipts continue at %d", y, OfficeBlock+1)
+		}
 	}
 }
 

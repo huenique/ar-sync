@@ -63,6 +63,14 @@ type Config struct {
 	// each laptop, this close together raise a "possible double entry"
 	// warning (default 600).
 	DupWindowSec int `json:"dupWindowSec"`
+	// RelayURL is the encrypted relay, e.g. https://mesh.silongstrategies.com/rtsync.
+	// Empty: LAN and OneDrive only.
+	RelayURL string `json:"relayUrl"`
+	// RelayFailoverSec: read the OneDrive folder only after the relay has been
+	// unreachable this long (default 60).
+	RelayFailoverSec int `json:"relayFailoverSec"`
+	// RelayWaitSec: long-poll length (default 25; must stay under nginx's timeout).
+	RelayWaitSec int `json:"relayWaitSec"`
 }
 
 func (c *Config) defaults() {
@@ -104,7 +112,7 @@ func (c *Config) defaults() {
 // Status is what the sidecar reports about itself.
 type Status struct {
 	LastPull    time.Time `json:"lastPull"`
-	LastPullVia string    `json:"lastPullVia"` // lan, share, deferred
+	LastPullVia string    `json:"lastPullVia"` // relay, lan, share, deferred
 	LastError   string    `json:"lastError,omitempty"`
 	Applied     int64     `json:"applied"`
 	Paused      string    `json:"paused,omitempty"` // why sync is paused, if it is
@@ -112,6 +120,11 @@ type Status struct {
 	RestartDue  bool      `json:"restartDue,omitempty"`
 	PeerLastSeq int64     `json:"peerLastSeq"`
 	TriggersOn  bool      `json:"triggersOn"`
+
+	// Route is the route of the last successful pull: relay, lan or share.
+	Route string `json:"route"`
+	// RelayDownSince: when the relay became unreachable (zero while it answers).
+	RelayDownSince time.Time `json:"relayDownSince"`
 }
 
 // Node is a running sidecar.
@@ -152,6 +165,8 @@ type Node struct {
 	statusMu     sync.Mutex
 	lastShare    time.Time
 	lastDelivery time.Time
+	lastBlock    time.Time
+	rl           *relayState // nil without a relay
 }
 
 // New opens the database and prepares the node. The database must be seeded.
@@ -176,6 +191,10 @@ func New(cfg Config, lg *log.Logger) (*Node, error) {
 		client: &http.Client{Timeout: 10 * time.Second}, lastToast: map[string]time.Time{}, Now: time.Now,
 		UpdaterRunning: func() bool { return UpdaterRunning() },
 		AroniumStarted: func() (time.Time, bool) { return ProcessStarted(cfg.AroniumImage) }}
+	if err := nd.initRelay(); err != nil {
+		eng.Close()
+		return nil, err
+	}
 	nd.Notify = nd.runNotify
 	nd.RestartAronium = func() error {
 		kind := "safe-restart" // idle 15 min and an empty receipt
@@ -403,11 +422,28 @@ func (n *Node) PullOnce(ctx context.Context) (applied int, via string, err error
 				s.LastError = err.Error()
 			}
 		})
+		n.noteRoute(via, err)
 	}()
 	var on bool
 	n.Engine(func(e *rt.DB) error { on = e.TriggersOn(); return nil })
 	if !on {
 		return 0, "deferred", nil
+	}
+	var relayErr error
+	if n.rl != nil {
+		a, err := n.relayPull(ctx)
+		applied += a
+		if err == nil && n.cfg.ShareDir != "" && n.peerNeedsShare() {
+			a, err = n.ReadShare() // a change the peer can't send by relay
+			applied += a
+		}
+		if err == nil {
+			return applied, "relay", nil
+		}
+		if errors.Is(err, rt.ErrMismatch) || errors.Is(err, ErrRewound) {
+			return applied, "relay", err
+		}
+		relayErr = err
 	}
 	var lanErr error
 	for _, base := range n.peerCandidates() {
@@ -421,11 +457,17 @@ func (n *Node) PullOnce(ctx context.Context) (applied int, via string, err error
 		}
 		lanErr = err
 	}
-	if n.cfg.ShareDir == "" {
+	if n.cfg.ShareDir == "" || (n.rl != nil && !n.relayFailedOver()) {
 		if lanErr == nil {
 			lanErr = errors.New("no peer address configured")
 		}
+		if n.rl != nil {
+			return applied, "", fmt.Errorf("relay: %v; lan: %v", relayErr, lanErr)
+		}
 		return applied, "", lanErr
+	}
+	if relayErr != nil {
+		lanErr = fmt.Errorf("relay: %v; lan: %v", relayErr, lanErr)
 	}
 	a, err := n.ReadShare()
 	applied += a
@@ -614,9 +656,7 @@ func (n *Node) ReadShare() (int, error) {
 	dir := n.shareDir()
 	var af ackFile
 	if raw, err := os.ReadFile(filepath.Join(dir, "ack-"+n.cfg.Peer+".json")); err == nil && json.Unmarshal(raw, &af) == nil && af.Hello.Node == n.cfg.Peer {
-		if err := n.notePeer(af.Hello); err != nil {
-			return 0, err
-		}
+		n.notePeerRemote(af.Hello)
 	}
 	total := 0
 	for _, s := range listSegs(dir, n.cfg.Peer) {
@@ -714,12 +754,14 @@ func (n *Node) Run(ctx context.Context) error {
 	defer srv.Close()
 	tick := time.NewTicker(time.Duration(n.cfg.PollMs) * time.Millisecond)
 	defer tick.Stop()
+	wake := n.startRelay(ctx)
 	for {
 		n.Step(ctx)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
+		case <-wake:
 		}
 	}
 }

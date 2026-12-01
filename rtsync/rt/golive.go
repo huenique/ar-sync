@@ -270,19 +270,29 @@ func (d *DB) commonCols(t string) (string, error) {
 // (e.g. 500000, so the next is ...-500001) for the given year, unless they are
 // already past it. Counter is local to each laptop.
 func SetReceiptBlock(path string, year int, start int64) error {
+	_, err := EnsureReceiptBlock(path, year, start)
+	return err
+}
+
+// EnsureReceiptBlock is SetReceiptBlock that also says whether it moved the
+// counter. A year with no counter row yet gets one, so the first receipt of a
+// new year already lands in the block.
+func EnsureReceiptBlock(path string, year int, start int64) (bool, error) {
 	d, err := Open(path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer d.Close()
 	name := fmt.Sprintf("Document.200.%d", year)
 	var cur sql.NullInt64
 	d.one("SELECT Value FROM Counter WHERE Name=?", name).Scan(&cur)
-	if cur.Int64 >= start {
-		return nil
+	if cur.Valid && cur.Int64 >= start {
+		return false, nil
 	}
-	_, err = d.exec("INSERT OR REPLACE INTO Counter(Name,Value) VALUES(?,?)", name, start)
-	return err
+	if _, err := d.exec("INSERT OR REPLACE INTO Counter(Name,Value) VALUES(?,?)", name, start); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Integrity runs PRAGMA integrity_check and foreign_key_check.

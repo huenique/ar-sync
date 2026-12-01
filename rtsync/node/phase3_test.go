@@ -268,3 +268,36 @@ func TestStuckChangeIsSetAsideAndReported(t *testing.T) {
 		t.Fatal("changes after the stuck one did not arrive")
 	}
 }
+
+func TestOfficeReceiptBlockFollowsTheYear(t *testing.T) {
+	a, b := pair(t, "")
+	ctx := context.Background()
+	c := &clock{t: time.Date(2026, 12, 31, 23, 58, 0, 0, time.Local)}
+	b.n.Now, a.n.Now = c.now, c.now
+	execSQL(t, b.aro, "INSERT OR REPLACE INTO Counter(Name,Value) VALUES('Document.200.2026',500003)")
+	b.n.Step(ctx)
+	a.n.Step(ctx)
+	// December: next year's counter is made ahead, the current one left alone.
+	if v := scalar(t, b.aro, "SELECT Value FROM Counter WHERE Name='Document.200.2027'"); v != "500000" {
+		t.Fatalf("office 2027 counter = %q, want 500000 before New Year", v)
+	}
+	if v := scalar(t, b.aro, "SELECT Value FROM Counter WHERE Name='Document.200.2026'"); v != "500003" {
+		t.Fatalf("office 2026 counter moved to %q", v)
+	}
+	if v := scalar(t, a.aro, "SELECT count(*) FROM Counter WHERE Name='Document.200.2027'"); v != "0" {
+		t.Fatal("the till's counter was touched")
+	}
+	// The office sells a few in January, then a later check must not move it back.
+	c.t = time.Date(2027, 1, 2, 9, 0, 0, 0, time.Local)
+	execSQL(t, b.aro, "UPDATE Counter SET Value=500007 WHERE Name='Document.200.2027'")
+	b.n.Step(ctx)
+	if v := scalar(t, b.aro, "SELECT Value FROM Counter WHERE Name='Document.200.2027'"); v != "500007" {
+		t.Fatalf("office 2027 counter = %q, want 500007", v)
+	}
+	// A year whose row is missing (e.g. the laptop was off all December) gets it on the first check.
+	c.t = time.Date(2028, 1, 1, 0, 5, 0, 0, time.Local)
+	b.n.Step(ctx)
+	if v := scalar(t, b.aro, "SELECT Value FROM Counter WHERE Name='Document.200.2028'"); v != "500000" {
+		t.Fatalf("office 2028 counter = %q, want 500000", v)
+	}
+}

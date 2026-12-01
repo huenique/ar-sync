@@ -21,6 +21,7 @@ This replaces the one-writer copy (ar-sync v1) with two laptops that both write.
   - Stock: travels as deltas, so concurrent sales add up.
   - The same stock entry on both laptops (a delivery, a count or a manual edit, not a sale) is applied twice. When both laptops record the same product and signed quantity within `dupWindowSec` (default 600 s), each shows a toast, "Possible double entry: ...". Nothing is undone (`rt/dupstock.go`).
   - Local to each laptop: Z reports, starting cash, counters, `Document.IsClockedOut` and `Payment.ZReportId`.
+- **Transport.** The main route is an end-to-end encrypted relay on our droplet. It only ever holds ciphertext. Next comes the LAN, when both laptops are in the shop, and last the OneDrive folder, once the relay has been down for 60 s. Setup and design: [RELAY.md](RELAY.md).
 - **Apply.** One short `BEGIN IMMEDIATE` transaction per batch, with a 5 s busy timeout. It is idempotent by origin and seq.
 
 ## Tests
