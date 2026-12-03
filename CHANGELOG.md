@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.1
+
+- **Updates install whenever a laptop is on.** The real-time supervisor (`rt-run.ps1`), which runs the whole time a laptop is on, now checks for a new release 5 minutes after it starts and then every hour.
+  - Before this, updates ran only at 03:00 and at logon. Both shop laptops are off at 03:00, and waking from sleep or a fast-startup boot isn't a logon, so neither laptop installed v1.1.9 or v1.2.0 for days.
+  - The check runs `update.ps1` in its own windowless process. Installing swaps the sync sidecar only and never closes Aronium.
+  - The 03:00 and logon triggers stay as they are.
+
 ## v1.2.0
 
 - **The encrypted relay is now the main route between the two laptops.**

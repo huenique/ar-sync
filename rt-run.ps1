@@ -8,7 +8,16 @@ $cfg = Get-SyncConfig -Path (Join-Path $PSScriptRoot 'config.json')
 $log = Join-Path $PSScriptRoot 'rt.log'
 $proc = $null
 $running = $null
+# Check for a new ar-sync release 5 minutes after start, then hourly, while this laptop is on.
+$nextUpdate = (Get-Date).AddMinutes(5)
+$updater = $null
 while ($true) {
+    if ((Get-Date) -ge $nextUpdate -and (-not $updater -or $updater.HasExited)) {
+        $nextUpdate = (Get-Date).AddHours(1)
+        try { $updater = Start-UpdateCheck -AppDir $PSScriptRoot } catch {
+            Write-SyncLog -Config $cfg -Level WARN -Message ('rt-run: could not start the update check: ' + $_.Exception.Message)
+        }
+    }
     try {
         $rt = Initialize-RtConfig -Config $cfg
         $bin = Get-RtBinary -AppDir $PSScriptRoot

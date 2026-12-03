@@ -1815,6 +1815,16 @@ function Invoke-SelfUpdate {
     }
 }
 
+function Start-UpdateCheck {
+    # Starts update.ps1 in its own windowless process and returns at once. Never in-process: an
+    # update replaces this module and the supervisor's own files. update.ps1 never closes Aronium;
+    # the sidecar swap after it is the same as at logon. Run hourly by rt-run.ps1, so any time a
+    # laptop is on counts (the Update task's 03:00 and logon triggers miss laptops that sleep).
+    param([Parameter(Mandatory)][string]$AppDir)
+    $run = Get-ScriptCommand -ScriptPath (Join-Path $AppDir 'update.ps1')
+    return (Start-Process -FilePath $run.Exe -ArgumentList $run.Args -WorkingDirectory $AppDir -WindowStyle Hidden -PassThru)
+}
+
 function Get-UpdateTaskXml {
     # Daily at 03:00 (or as soon as the laptop is on after that) and 10 minutes after logon.
     param([Parameter(Mandatory)][string]$ScriptPath, [Parameter(Mandatory)][string]$UserId, [datetime]$Start = (Get-Date).Date)

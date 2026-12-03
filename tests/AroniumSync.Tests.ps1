@@ -1325,6 +1325,20 @@ Describe 'Real-time sync hooks (<Kind> DB)' -ForEach $Cases {
         Get-ProtocolCommand -HandlerScript (Join-Path $app 'protocol-handler.ps1') | Should -BeLike ('"' + (Join-Path $app 'rt\arsync-run.exe') + '" "*protocol-handler.ps1" "%1"')
     }
 
+    It 'checks for a new release from the always-running supervisor, hourly, in its own windowless process' {
+        $app = Join-Path $TestDrive ('inst-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force (Join-Path $app 'rt') | Out-Null
+        Set-Content -LiteralPath (Join-Path $app 'rt\arsync-run.exe') -Value 'x'
+        Mock Start-Process -ModuleName AroniumSync { [pscustomobject]@{ HasExited = $false } }
+        [void](Start-UpdateCheck -AppDir $app)
+        Should -Invoke Start-Process -ModuleName AroniumSync -Times 1 -Exactly -ParameterFilter {
+            $FilePath -eq (Join-Path $app 'rt\arsync-run.exe') -and ($ArgumentList -join ' ') -like '*update.ps1*' -and ($ArgumentList -join ' ') -notmatch 'powershell'
+        }
+        $sup = Get-Content -Raw (Join-Path $PSScriptRoot '..\rt-run.ps1')
+        $sup | Should -Match 'Start-UpdateCheck'
+        $sup | Should -Match 'AddHours\(1\)'
+    }
+
     It 'drops the 5-minute restore check on the viewing laptop once real-time sync is set up' {
         $B = $L.B
         Mock Register-ScheduledTask -ModuleName AroniumSync { }

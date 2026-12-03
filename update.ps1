@@ -1,5 +1,6 @@
 # update.ps1 - update Aronium Sync from the published GitHub releases of huenique/ar-sync.
-# Run by Task Scheduler daily at 03:00 and 10 minutes after logon. Never runs during a sync step.
+# Run by Task Scheduler daily at 03:00 and 10 minutes after logon, and hourly by rt-run.ps1 while the
+# laptop is on (v1.2.1+). Never runs during a sync step. Never closes Aronium.
 #
 #   Newest release:      powershell -ExecutionPolicy Bypass -File update.ps1
 #   One exact release:   powershell -ExecutionPolicy Bypass -File update.ps1 -Version v1.2.0
