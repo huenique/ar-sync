@@ -1643,6 +1643,29 @@ function Test-UpdatePackage {
     return (Test-ModuleImport -ModulePath (Join-Path $root 'AroniumSync.psm1') -ConfigPath $ConfigPath -AppDir $AppDir)
 }
 
+function Copy-FileReplacing {
+    # Copies Src over Dest. A program that is running (rt\arsync-run.exe runs the update task itself,
+    # and the real-time supervisor) can't be overwritten, but Windows lets it be renamed: move it
+    # aside as Dest.old-<id> and copy the new file in. Remove-StaleUpdateFiles deletes those later.
+    param([Parameter(Mandatory)][string]$Src, [Parameter(Mandatory)][string]$Dest)
+    try {
+        Copy-Item -LiteralPath $Src -Destination $Dest -Force -ErrorAction Stop
+    } catch [System.IO.IOException] {
+        if (-not (Test-Path -LiteralPath $Dest)) { throw }
+        $aside = $Dest + '.old-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+        [IO.File]::Move($Dest, $aside)
+        Copy-Item -LiteralPath $Src -Destination $Dest -Force -ErrorAction Stop
+    }
+}
+
+function Remove-StaleUpdateFiles {
+    # Deletes files an earlier update moved aside (*.old-<id>); ones still running stay until next time.
+    param([Parameter(Mandatory)][string]$AppDir)
+    Get-ChildItem -LiteralPath $AppDir -Recurse -File -Filter '*.old-*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '\.old-[0-9a-f]{8}$' } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
+
 function Copy-PackageIntoInstall {
     # Copies every package file into AppDir. Before overwriting, saves the old file in BackupDir;
     # files that did not exist yet are listed in BackupDir\added.txt so a rollback can remove them.
@@ -1665,7 +1688,7 @@ function Copy-PackageIntoInstall {
             $added.Add($rel)
             [IO.File]::WriteAllLines($addedPath, $added.ToArray())
         }
-        Copy-Item -LiteralPath $f.Full -Destination $dest -Force
+        Copy-FileReplacing -Src $f.Full -Dest $dest
         Unblock-File -LiteralPath $dest -ErrorAction SilentlyContinue
     }
 }
@@ -1676,7 +1699,7 @@ function Restore-InstallFromBackup {
     $files = Join-Path (Get-NormalPath $BackupDir) 'files'
     if (Test-Path -LiteralPath $files) {
         foreach ($f in @(Get-TreeFiles -Root $files)) {
-            Copy-Item -LiteralPath $f.Full -Destination (Join-Path $AppDir $f.Rel) -Force
+            Copy-FileReplacing -Src $f.Full -Dest (Join-Path $AppDir $f.Rel)
         }
     }
     $addedPath = Join-Path $BackupDir 'added.txt'
@@ -1731,6 +1754,7 @@ function Invoke-SelfUpdate {
     }
     $mutex = Get-SyncMutex -Config $Config -WaitSeconds $MutexWaitSeconds
     if (-not $mutex) { Write-SyncLog -Config $Config -Message 'Update skipped: a sync step is running.'; return 'busy' }
+    Remove-StaleUpdateFiles -AppDir $AppDir
     $work = $null
     $backup = Join-Path $AppDir 'update-backup'
     $copied = $false

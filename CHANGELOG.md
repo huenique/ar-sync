@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.2
+
+- **Fix: updates failed on every laptop since v1.1.8.**
+  - Installing has to replace `rtrsync-run.exe`, the no-window launcher. That launcher was running at the time, because the update task itself and the real-time supervisor both run through it, so the copy failed and the update rolled back.
+  - Because of this, the till stayed on v1.1.9 and the office laptop on v1.1.8, even though the update task ran.
+  - An update now moves a running program aside (`*.old-<id>`) and copies the new one in. Windows allows this for a running program. The moved-aside copies are deleted on the next update.
+  - The rollback works the same way.
+
 ## v1.2.1
 
 - **Updates install whenever a laptop is on.** The real-time supervisor (`rt-run.ps1`), which runs the whole time a laptop is on, now checks for a new release 5 minutes after it starts and then every hour.

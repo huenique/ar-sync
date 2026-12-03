@@ -1205,6 +1205,32 @@ Describe 'Self-update guards' {
         Get-InstalledVersion -AppDir $RepoRoot | Should -Not -Be 'v0.0.0'
     }
 
+    It 'installs over a launcher that is running (it runs the update itself) and can roll back' {
+        $root = Join-Path $TestDrive ('run-' + [guid]::NewGuid().ToString('N'))
+        $install = Join-Path $root 'install'; $stage = Join-Path $root 'stage'; $bk = Join-Path $root 'bk'
+        New-Item -ItemType Directory -Force (Join-Path $install 'rt'), (Join-Path $stage 'rt'), $bk | Out-Null
+        $exe = Join-Path $install 'rt\arsync-run.exe'
+        Copy-Item (Join-Path $env:SystemRoot 'System32\PING.EXE') $exe
+        Set-Content -LiteralPath (Join-Path $install 'VERSION') -Value 'v1.0.0'
+        Set-Content -LiteralPath (Join-Path $stage 'VERSION') -Value 'v9.9.9'
+        Set-Content -LiteralPath (Join-Path $stage 'rt\arsync-run.exe') -Value 'new launcher'
+        $p = Start-Process -FilePath $exe -ArgumentList '-n', '30', '127.0.0.1' -WindowStyle Hidden -PassThru
+        try {
+            Start-Sleep -Milliseconds 500
+            { Copy-Item -LiteralPath (Join-Path $stage 'rt\arsync-run.exe') -Destination $exe -Force -ErrorAction Stop } | Should -Throw
+            Copy-PackageIntoInstall -Stage $stage -AppDir $install -BackupDir $bk
+            (Get-Content -Raw $exe).Trim() | Should -Be 'new launcher'
+            (Get-Content -Raw (Join-Path $install 'VERSION')).Trim() | Should -Be 'v9.9.9'
+            @(Get-ChildItem (Join-Path $install 'rt') -Filter 'arsync-run.exe.old-*').Count | Should -Be 1
+            Restore-InstallFromBackup -AppDir $install -BackupDir $bk
+            (Get-Content -Raw (Join-Path $install 'VERSION')).Trim() | Should -Be 'v1.0.0'
+            (Get-Item $exe).Length | Should -Be (Get-Item (Join-Path $env:SystemRoot 'System32\PING.EXE')).Length
+        } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit(5000) | Out-Null }
+        Remove-StaleUpdateFiles -AppDir $install
+        @(Get-ChildItem (Join-Path $install 'rt') -Filter '*.old-*').Count | Should -Be 0
+        Test-Path -LiteralPath $exe | Should -BeTrue
+    }
+
     It 'update task runs daily at 03:00 and 10 min after logon, as the logged-on user' {
         [xml]$x = Get-UpdateTaskXml -ScriptPath 'C:\x\update.ps1' -UserId 'PC\shop' -Start ([datetime]'2026-11-26')
         $x.Task.Triggers.CalendarTrigger.StartBoundary | Should -Be '2026-11-26T03:00:00'
